@@ -1,0 +1,140 @@
+name: macOS Intel
+
+# Standalone, self-contained Intel Mac build that produces an unsigned .dmg and
+# publishes it to a GitHub Release. The upstream jobs in build-release.yml are
+# gated to the LadybirdBrowser/ladybird repository and target arm64, so this
+# workflow builds the Intel target itself. The 'build' composite action does not
+# check out the repository, so this workflow checks out the ref first.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to build and release"
+        type: string
+        required: true
+      ref:
+        description: "Git ref to check out when triggered with 'workflow_call'"
+        type: string
+        required: false
+        default: "master"
+      xcode_version:
+        description: "Xcode version to use for the build"
+        type: string
+        required: false
+        default: "26.5"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build and release"
+        type: string
+        required: true
+      xcode_version:
+        description: "Xcode version to use for the build"
+        type: string
+        required: false
+        default: "26.5"
+
+# Required to create the GitHub Release.
+permissions:
+  contents: write
+
+jobs:
+  macOS-intel:
+    name: "Intel Mac (${{ inputs.version }})"
+    runs-on: "macos-26-intel"
+
+    steps:
+      - name: Check out Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build Ladybird
+        uses: $/.github/actions/build
+        with:
+          os: "macOS"
+          arch: "x86_64"
+          toolchain: "Clang"
+          build_preset: "Distribution"
+          version: "${{ inputs.version }}"
+          xcode_version: "${{ inputs.xcode_version }}"
+          use_caches: "false"
+
+      - name: Verify App Bundle
+        run: |
+          set -euo pipefail
+          app_path="${{ github.workspace }}/Install/bundle/Ladybird.app"
+          if [[ ! -d "${app_path}" ]]; then
+            echo "ERROR: App bundle not found at ${app_path}"
+            echo "Contents of the install prefix:"
+            find "${{ github.workspace }}/Install" -maxdepth 3 -print
+            exit 1
+          fi
+          echo "App bundle found:"
+          du -sh "${app_path}"
+          echo "Service helpers (Contents/MacOS):"
+          ls -la "${app_path}/Contents/MacOS"
+          echo "Bundled shared libraries (Contents/lib):"
+          ls "${app_path}/Contents/lib" | head -n 20
+          echo "Qt plugins (Contents/PlugIns):"
+          ls "${app_path}/Contents/PlugIns" || true
+
+      - name: Create DMG
+        run: |
+          set -euo pipefail
+          dmg_name="Ladybird-macOS-x86_64"
+          dmg_out_dir="${{ github.workspace }}/Build/packages"
+          app_path="${{ github.workspace }}/Install/bundle/Ladybird.app"
+
+          mkdir -p "${dmg_out_dir}"
+          rm -f "${dmg_out_dir}/${dmg_name}.dmg"
+
+          # Stage the .app alongside an 'Applications' symlink so the user can
+          # drag the app into Applications after mounting.
+          staging_dir="${dmg_out_dir}/staging"
+          rm -rf "${staging_dir}"
+          mkdir -p "${staging_dir}"
+          ditto "${app_path}" "${staging_dir}/Ladybird.app"
+          ln -s /Applications "${staging_dir}/Applications"
+
+          hdiutil create \
+            -volname "Ladybird" \
+            -srcfolder "${staging_dir}" \
+            -ov -format UDZO \
+            "${dmg_out_dir}/${dmg_name}.dmg"
+
+          rm -rf "${staging_dir}"
+          ls -la "${dmg_out_dir}"
+          du -h "${dmg_out_dir}/${dmg_name}.dmg"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: "macOS-x86_64"
+          path: |
+            Build/packages/Ladybird-macOS-x86_64.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          dmg_name="Ladybird-macOS-x86_64"
+          dmg_path="${{ github.workspace }}/Build/packages/${dmg_name}.dmg"
+          if [[ ! -f "${dmg_path}" ]]; then
+            echo "ERROR: DMG not found at ${dmg_path}"
+            exit 1
+          fi
+          gh release create "${{ inputs.version }}" \
+            "${dmg_path}" \
+            --title "Ladybird ${{ inputs.version }} (Intel Mac, unsigned)" \
+            --notes "Unsigned Intel Mac (.dmg) build of Ladybird \${{ inputs.version }}. Built on macOS 26 Intel with Xcode \${{ inputs.xcode_version }}.
+
+This build is not code-signed or notarized. After mounting the .dmg, if macOS
+blocks the app, open it with:
+  xattr -dr com.apple.quarantine /Applications/Ladybird.app
+or right-click the app and choose 'Open'." \
+            --clobber

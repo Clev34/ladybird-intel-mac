@@ -27,6 +27,10 @@ inputs:
     description: 'Whether to restore and save caches of downloaded files and build artifacts'
     required: false
     default: 'true'
+  xcode_version:
+    description: 'The Xcode version to select on macOS runners (e.g. 26.5)'
+    required: false
+    default: '27'
 
 runs:
   using: 'composite'
@@ -40,6 +44,7 @@ runs:
         toolchain: ${{ inputs.toolchain }}
         build_preset: ${{ inputs.build_preset }}
         use_caches: ${{ inputs.use_caches }}
+        xcode_version: ${{ inputs.xcode_version }}
 
     # Use the compiler version for the ccache compiler hash. Otherwise, if plugins are enabled, the plugin .so files
     # are included in the hash. This results in clean builds on every run as the .so files are rebuilt.
