@@ -128,13 +128,9 @@ jobs:
             echo "ERROR: DMG not found at ${dmg_path}"
             exit 1
           fi
+          notes="Unsigned Intel Mac (.dmg) build of Ladybird ${{ inputs.version }}. Built on macOS 26 Intel with Xcode ${{ inputs.xcode_version }}. This build is not code-signed or notarized. After mounting the .dmg, if macOS blocks the app, run: xattr -dr com.apple.quarantine /Applications/Ladybird.app, or right-click the app and choose Open."
           gh release create "${{ inputs.version }}" \
             "${dmg_path}" \
             --title "Ladybird ${{ inputs.version }} (Intel Mac, unsigned)" \
-            --notes "Unsigned Intel Mac (.dmg) build of Ladybird \${{ inputs.version }}. Built on macOS 26 Intel with Xcode \${{ inputs.xcode_version }}.
-
-This build is not code-signed or notarized. After mounting the .dmg, if macOS
-blocks the app, open it with:
-  xattr -dr com.apple.quarantine /Applications/Ladybird.app
-or right-click the app and choose 'Open'." \
+            --notes "${notes}" \
             --clobber
