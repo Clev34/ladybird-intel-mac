@@ -87,23 +87,51 @@ runs:
       if: ${{ inputs.os == 'macOS' }}
       shell: bash
       run: |
+        export HOMEBREW_NO_AUTO_UPDATE=1
+        export HOMEBREW_CURL_CONNECT_TIMEOUT=120
+        export HOMEBREW_CURL_LOW_SPEED_LIMIT=100
+        export HOMEBREW_CURL_LOW_SPEED_TIME=60
+
         brew update
 
         brew unlink openssl@3 || true
 
-        brew install \
-            autoconf \
-            autoconf-archive \
-            automake \
-            bash \
-            ccache \
-            coreutils \
-            libtool \
-            nasm \
-            ninja \
-            pkg-config \
-            sccache \
-            unzip
+        brew_ok=0
+        for attempt in 1 2 3 4 5; do
+            echo "::group::Installing Homebrew dependencies (attempt ${attempt}/5)"
+            # Guard against 'set -e' killing the script before we can read the
+            # exit status: toggle it off only around the install, then re-apply.
+            set +e
+            brew install \
+                autoconf \
+                autoconf-archive \
+                automake \
+                bash \
+                ccache \
+                coreutils \
+                libtool \
+                nasm \
+                ninja \
+                pkg-config \
+                sccache \
+                unzip
+            status=$?
+            set -e
+            if [ ${status} -eq 0 ]; then
+                brew_ok=1
+                echo "::endgroup::"
+                echo "Homebrew dependencies installed successfully on attempt ${attempt}."
+                break
+            fi
+            echo "::endgroup::"
+            echo "::error::brew install failed on attempt ${attempt} (status ${status}); retrying in 30s"
+            sleep 30
+        done
+
+        if [ ${brew_ok} -ne 1 ]; then
+            echo "::error::Failed to install Homebrew dependencies after 5 attempts"
+            exit 1
+        fi
 
     - name: 'Install Dependencies'
       if: ${{ inputs.os == 'Windows' }}
