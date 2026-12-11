@@ -129,8 +129,10 @@ jobs:
             exit 1
           fi
           notes="Unsigned Intel Mac (.dmg) build of Ladybird ${{ inputs.version }}. Built on macOS 26 Intel with Xcode ${{ inputs.xcode_version }}. This build is not code-signed or notarized. After mounting the .dmg, if macOS blocks the app, run: xattr -dr com.apple.quarantine /Applications/Ladybird.app, or right-click the app and choose Open."
+          # --clobber was added to gh in v2.28.0, but the runner's preinstalled gh is
+          # older and rejects the flag. Delete-then-create is version-independent and idempotent.
+          gh release delete "${{ inputs.version }}" --yes || true
           gh release create "${{ inputs.version }}" \
             "${dmg_path}" \
             --title "Ladybird ${{ inputs.version }} (Intel Mac, unsigned)" \
-            --notes "${notes}" \
-            --clobber
+            --notes "${notes}"
