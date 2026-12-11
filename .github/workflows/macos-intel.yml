@@ -34,9 +34,11 @@ on:
         required: false
         default: "26.5"
 
-# Required to create the GitHub Release.
+# contents: write creates the GitHub Release; actions: read lets the composite
+# build/setup actions read and restore the build caches (use_caches: true).
 permissions:
   contents: write
+  actions: read
 
 jobs:
   macOS-intel:
@@ -58,7 +60,7 @@ jobs:
           build_preset: "Distribution"
           version: "${{ inputs.version }}"
           xcode_version: "${{ inputs.xcode_version }}"
-          use_caches: "false"
+          use_caches: "true"
 
       - name: Verify App Bundle
         run: |
