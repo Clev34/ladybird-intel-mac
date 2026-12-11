@@ -96,35 +96,96 @@ runs:
 
         brew unlink openssl@3 || true
 
+        # ---- hard-timeout watchdog ----------------------------------------
+        # A Tier 3 Intel runner (macos-26-intel) builds some formulae from
+        # source, and a from-source compile can DEADLOCK indefinitely. A retry
+        # loop cannot catch a hang because a hung process never returns, so
+        # wrap each 'brew install' in a hard per-formula timeout: on expiry,
+        # kill the command's whole process group and fail that formula, which
+        # (a) unblocks the job and (b) names which formula stalled, in the log.
+        # 'gtimeout' (coreutils) is chicken-and-egg because coreutils is itself
+        # in the install set, so use a pre-install 'perl' alarm watchdog.
+        timeout() {
+            local secs="$1"
+            shift
+            # No/zero timeout: run directly as a fork, never 'exec' (which would
+            # replace this shell and kill the enclosing for-loop).
+            if [ -z "${secs}" ] || [ "${secs}" -eq 0 ] 2>/dev/null; then
+                "$@"
+                return $?
+            fi
+            perl -e '
+                eval { use POSIX; 1 };
+                my $t = shift;
+                my $pid = fork();
+                if (!defined $pid) { exit 1; }
+                if ($pid == 0) {
+                    POSIX::setpgid(0, 0) if defined &POSIX::setpgid;
+                    exec @ARGV or exit 127;
+                }
+                local $SIG{ALRM} = sub {
+                    kill "TERM", -"$pid";
+                    kill "TERM", $pid;
+                    sleep 3;
+                    kill "KILL", -"$pid";
+                    kill "KILL", $pid;
+                    exit 124;
+                };
+                alarm $t;
+                waitpid($pid, 0);
+                alarm 0;
+                exit($? >> 8);
+            ' "${secs}" "$@"
+        }
+
+        # Formulae to install. ccache/sccache are dropped: they are build
+        # caches with no benefit on a fresh use_caches:false runner, and they
+        # only add weight to a from-source Tier 3 build.
+        FORMULAE=(
+            autoconf
+            autoconf-archive
+            automake
+            bash
+            coreutils
+            libtool
+            nasm
+            ninja
+            pkg-config
+            unzip
+        )
+
+        # Per-formula hard timeout in seconds. 30 min far exceeds a legitimate
+        # build of any of these light formulae; anything longer is a deadlock.
+        FORMULA_TIMEOUT=1800
+
         brew_ok=0
         for attempt in 1 2 3 4 5; do
             echo "::group::Installing Homebrew dependencies (attempt ${attempt}/5)"
-            # Guard against 'set -e' killing the script before we can read the
-            # exit status: toggle it off only around the install, then re-apply.
+            # 'set -e' is active in this step; toggle it off only around the
+            # installs so we can read each exit status and decide on a retry.
             set +e
-            brew install \
-                autoconf \
-                autoconf-archive \
-                automake \
-                bash \
-                ccache \
-                coreutils \
-                libtool \
-                nasm \
-                ninja \
-                pkg-config \
-                sccache \
-                unzip
-            status=$?
+            install_failed=0
+            last_status=0
+            for formula in "${FORMULAE[@]}"; do
+                echo "  -> brew install ${formula} (hard timeout ${FORMULA_TIMEOUT}s)"
+                last_status=0
+                timeout "${FORMULA_TIMEOUT}" brew install "${formula}"
+                last_status=$?
+                if [ "${last_status}" -ne 0 ]; then
+                    echo "::error::brew install ${formula} failed on attempt ${attempt} (status ${last_status}; 124 = hard timeout / hang)"
+                    install_failed=1
+                    break
+                fi
+            done
             set -e
-            if [ ${status} -eq 0 ]; then
+            if [ "${install_failed}" -eq 0 ]; then
                 brew_ok=1
                 echo "::endgroup::"
                 echo "Homebrew dependencies installed successfully on attempt ${attempt}."
                 break
             fi
             echo "::endgroup::"
-            echo "::error::brew install failed on attempt ${attempt} (status ${status}); retrying in 30s"
+            echo "::error::brew install failed on attempt ${attempt}; retrying in 30s"
             sleep 30
         done
 
