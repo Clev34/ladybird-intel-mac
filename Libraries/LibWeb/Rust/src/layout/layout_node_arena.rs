@@ -2582,7 +2582,6 @@ impl LayoutNodeArena {
         };
         if previous_offset.unwrap_or_default() != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
         let bound_row = self.bound_row(element);
         let mut cursor = (!bound_row.is_invalid()).then_some(bound_row);
@@ -2616,7 +2615,6 @@ impl LayoutNodeArena {
         };
         if previous_offset != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
         let bound_row = self.bound_pseudo_element_row(generator, generated_for);
         if !bound_row.is_invalid() {
@@ -2628,7 +2626,6 @@ impl LayoutNodeArena {
     pub(crate) fn set_viewport_scroll_offset(&mut self, offset: CssPixelPoint) {
         if std::mem::replace(&mut self.viewport_scroll_offset, offset) != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
     }
 
@@ -6008,6 +6005,34 @@ impl LayoutNodeArena {
             return CaseLanguage::Default;
         };
         self.with_style_store(|engine| CaseLanguage::from_tag(engine.text_language_tag(node)))
+    }
+
+    /// The language of a text or of the content of a box, which selects the OpenType language system its fonts shape
+    /// its text in. An anonymous box has the language of the box it's in.
+    pub(crate) fn shaping_language(&self, id: NodeSlotId) -> libgfx_rust::text_layout::ShapingLanguage {
+        use libgfx_rust::text_layout::ShapingLanguage;
+        if self.data(id).kind.get() == NodeKind::GeneratedTextNode {
+            return self
+                .generated_text_language_tag(id)
+                .as_deref()
+                .map_or_else(ShapingLanguage::default, ShapingLanguage::from_tag);
+        }
+        let mut id = id;
+        loop {
+            if let Some(node) = self.node_style_node(id) {
+                return self.with_style_store(|engine| {
+                    ShapingLanguage::from_tag(if node.text_index().is_some() {
+                        engine.text_line_break_language_tag(node)
+                    } else {
+                        engine.element_language_tag(node)
+                    })
+                });
+            }
+            id = self.data(id).parent.get();
+            if id.is_invalid() {
+                return ShapingLanguage::default();
+            }
+        }
     }
 
     pub(crate) fn set_text_content(&mut self, id: NodeSlotId, content: TextContent) {

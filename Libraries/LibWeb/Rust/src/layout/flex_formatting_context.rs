@@ -723,6 +723,27 @@ impl<'pass> FlexFormattingContext<'pass> {
                     .unwrap()
                     .cross
                     .is_intrinsic_sizing_constraint())
+            || self.cross_size_fills_html_element()
+    }
+
+    /// Whether the container is a quirks-mode body whose cross size is the block size with which it fills the html
+    /// element, which its parent resolved ahead of its layout.
+    // INTEROP: Like Chrome and WebKit, a row body stretches and aligns its items in that size, though like Firefox and
+    //          WebKit, it is no definite size for percentages inside them.
+    fn cross_size_fills_html_element(&self) -> bool {
+        !self.cross_axis_is_horizontal()
+            && !self
+                .layout_input
+                .as_ref()
+                .unwrap()
+                .sizing
+                .root_is_measured_for_its_content_block_size
+            && !self
+                .available_space_for_items
+                .unwrap()
+                .cross
+                .is_intrinsic_sizing_constraint()
+            && self.sizing().fills_html_element(self.run.box_)
     }
 
     fn has_definite_main_size(&self, index: usize) -> bool {
@@ -1346,22 +1367,64 @@ impl<'pass> FlexFormattingContext<'pass> {
         cross_size
     }
 
+    /// The cells of an item to measure its intrinsic inline sizes with.
+    fn inline_size_measurement_cells(&self, index: usize) -> used_values::RootInputCells {
+        let mut cells = self.flex_item_details[index].cells;
+        let inputs = &self.flex_item_details[index].inputs;
+        // NB: The block size of a replaced item with a natural inline size, where flexing gave it that size along the
+        //     main axis, isn't its own, so it doesn't replace its natural inline size through the aspect ratio. A
+        //     stretched block size in the cross axis does.
+        if !self.main_axis_is_parallel_to_inline_axis_of_item(index)
+            && inputs.is_replaced_box
+            && inputs.auto_content_size.width.is_some()
+            && inputs.style.height().is_auto()
+        {
+            cells.has_definite_block_size = false;
+        }
+        cells
+    }
+
     fn calculate_min_content_inline_size(&self, index: usize) -> CssPixels {
         let sizing = self.sizing();
         let node = self.flex_items[index].box_;
         let constraints = self.item_containing_block_constraints();
-        let cells = &self.flex_item_details[index].cells;
+        let cells = &self.inline_size_measurement_cells(index);
         if cells.has_definite_block_size {
             sizing.calculate_min_content_inline_size_at_definite_block_size(
-                sizing_context::SizedBox::new(node, &self.flex_item_details[index].cells),
+                sizing_context::SizedBox::new(node, cells),
                 constraints,
                 cells.content_block_size,
             )
         } else {
-            sizing.calculate_min_content_inline_size(
-                sizing_context::SizedBox::new(node, &self.flex_item_details[index].cells),
+            sizing.calculate_min_content_inline_size(sizing_context::SizedBox::new(node, cells), constraints)
+        }
+    }
+
+    /// Whether the content contribution of an item in the inline cross axis ignores the block main size that flexing
+    /// gave it. An item with an aspect ratio and an automatic main size takes a definite block size from flexing, but
+    /// its contribution doesn't depend on it.
+    fn contribution_ignores_flexed_block_main_size(&self, index: usize) -> bool {
+        self.cross_axis_is_horizontal()
+            && !self.main_axis_is_parallel_to_inline_axis_of_item(index)
+            && self.flex_item_details[index].inputs.preferred_aspect_ratio.is_some()
+            && !self.flex_item_details[index].inputs.is_replaced_box
+            && self.should_treat_main_size_as_auto(index)
+    }
+
+    fn calculate_content_inline_size_at_indefinite_block_size(&self, index: usize, max_content: bool) -> CssPixels {
+        let sizing = self.sizing();
+        let mut cells = self.flex_item_details[index].cells;
+        cells.has_definite_block_size = false;
+        let sized = sizing_context::SizedBox::new(self.flex_items[index].box_, &cells);
+        let constraints = self.item_containing_block_constraints();
+        if max_content {
+            sizing.calculate_max_content_inline_size_with_available_space(
+                sized,
+                self.available_space_for_items.unwrap().space.inline_size,
                 constraints,
             )
+        } else {
+            sizing.calculate_min_content_inline_size(sized, constraints)
         }
     }
 
@@ -1369,16 +1432,16 @@ impl<'pass> FlexFormattingContext<'pass> {
         let sizing = self.sizing();
         let node = self.flex_items[index].box_;
         let constraints = self.item_containing_block_constraints();
-        let cells = &self.flex_item_details[index].cells;
+        let cells = &self.inline_size_measurement_cells(index);
         if cells.has_definite_block_size {
             sizing.calculate_max_content_inline_size_at_definite_block_size(
-                sizing_context::SizedBox::new(node, &self.flex_item_details[index].cells),
+                sizing_context::SizedBox::new(node, cells),
                 constraints,
                 cells.content_block_size,
             )
         } else {
             sizing.calculate_max_content_inline_size_with_available_space(
-                sizing_context::SizedBox::new(node, &self.flex_item_details[index].cells),
+                sizing_context::SizedBox::new(node, cells),
                 self.available_space_for_items.unwrap().space.inline_size,
                 constraints,
             )
@@ -1670,7 +1733,13 @@ impl<'pass> FlexFormattingContext<'pass> {
             && !self.has_definite_cross_size(index)
             && self.has_definite_main_size_used(&self.container_cells)
         {
-            flex_base_size = self.inner_main_size_used(&self.container_cells);
+            // https://drafts.csswg.org/css-sizing-3/#stretch-fit-size
+            // NB: The stretch-fit size fills the container with the item's margin box, treating auto margins as zero.
+            let item = &self.flex_items[index];
+            let margins = item.margins.main_before + item.margins.main_after;
+            let borders_and_padding = item.borders_and_padding.main_before + item.borders_and_padding.main_after;
+            flex_base_size = (self.inner_main_size_used(&self.container_cells) - margins - borders_and_padding)
+                .max(CssPixels::default());
         }
         // https://drafts.csswg.org/css-sizing-4/#aspect-ratio-size-transfers
         // NB: Cross axis limits transfer to an indefinite main size.
@@ -2939,6 +3008,11 @@ impl<'pass> FlexFormattingContext<'pass> {
             used_main_space += self.main_gap() * item_count.wrapping_sub(1);
 
             let remaining = self.flex_lines[line_index].remaining_free_space;
+            // NB: Auto margins only take the free space when it is positive; otherwise they are treated as 0 and
+            //     justify-content aligns the items as usual. Without a known free space (under an intrinsic sizing
+            //     constraint), we keep justify-content out of lines with auto margins.
+            let auto_margins_absorb_free_space =
+                auto_margins > 0 && remaining.is_none_or(|value| value > CssPixels::default());
             if remaining.is_some_and(|value| value > CssPixels::default()) && auto_margins > 0 {
                 let distribution = SpaceDistribution::new(remaining.unwrap(), auto_margins, 0, 1);
                 let mut auto_margin_index = 0;
@@ -2971,7 +3045,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             let mut initial_offset = CssPixels::default();
             // NB: Where the cursor starts at the right or bottom, the items are placed backwards from there.
             let mut cursor_right = false;
-            if auto_margins == 0 && item_count > 0 {
+            if !auto_margins_absorb_free_space && item_count > 0 {
                 let inner_main_size = self.inner_main_size_used(&self.container_cells);
                 let justify = self
                     .container
@@ -3978,6 +4052,11 @@ impl<'pass> FlexFormattingContext<'pass> {
         if !self.cross_axis_is_horizontal() || !self.has_definite_main_size(index) {
             return None;
         }
+        // INTEROP: Other engines only transfer the preferred main size of an item through its aspect ratio to its
+        //          contribution, not a main size that its flex basis, its content or flexing gives it.
+        if self.should_treat_main_size_as_auto(index) {
+            return None;
+        }
         // https://www.w3.org/TR/CSS2/visudet.html#inline-replaced-width
         // If 'height' and 'width' both have computed values of 'auto' [...] then that intrinsic width
         // is the used value of 'width'.
@@ -4026,6 +4105,9 @@ impl<'pass> FlexFormattingContext<'pass> {
         let mut size = if cross_size_auto {
             self.cross_size_transferred_from_definite_main_size(index)
                 .unwrap_or_else(|| {
+                    if self.contribution_ignores_flexed_block_main_size(index) {
+                        return self.calculate_content_inline_size_at_indefinite_block_size(index, max_content);
+                    }
                     if max_content {
                         self.calculate_max_content_cross_size(index)
                     } else {

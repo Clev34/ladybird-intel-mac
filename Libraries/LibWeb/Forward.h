@@ -55,8 +55,6 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 namespace Web {
 
 class AutoScrollHandler;
-class DragAndDropEventHandler;
-class ElementResizeAction;
 class EventHandler;
 class MiddleButtonScrollHandler;
 class InputEventsTarget;
@@ -505,11 +503,6 @@ class DocumentTranslator;
 namespace Web::Editing {
 
 class EditCommand;
-class EditingHistory;
-class SpellCheckController;
-class SpellingMarkers;
-class WritingSuggestionController;
-class UndoStep;
 enum class HistoryAction : u8;
 
 }
@@ -643,7 +636,6 @@ class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
 class ElementInternals;
-class EventHandler;
 class EventLoop;
 class External;
 class FormAssociatedElement;
@@ -845,8 +837,6 @@ class ForcedReadScope;
 class Node;
 class NodeArena;
 class NodeWithStyle;
-class TextNode;
-class Viewport;
 
 using BegunRead = RustFFI::BegunRead;
 

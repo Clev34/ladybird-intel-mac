@@ -44,6 +44,7 @@
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
+#include <LibWeb/HTML/HTMLTableColElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
@@ -792,7 +793,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 auto identity = identities[next_element_identity++];
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
-                Layout::publish_table_spans(*element);
+                if (is<HTML::HTMLTableCellElement>(*element) || is<HTML::HTMLTableColElement>(*element))
+                    DOM::RustFFI::rust_html_table_publish_spans(element);
                 if (is<HTML::HTMLFrameSetElement>(*element))
                     DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
@@ -858,7 +860,7 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
         // As is being in the shadow tree of the focused text control.
         if (focused_text_control) {
             if (auto* shadow_root = as_if<DOM::ShadowRoot>(node->root()); shadow_root && shadow_root->host() == focused_text_control)
-                Layout::publish_is_in_focused_text_control(*node);
+                DOM::RustFFI::rust_html_publish_is_in_focused_text_control(node.ptr(), true);
         }
     }
 
@@ -1842,16 +1844,19 @@ void record_top_layer_changed(DOM::Document& document)
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(members.size());
     auto& style_engine = document.style_computer().style_engine();
+    GC::RootVector<GC::Ref<DOM::Element>> members_waiting_to_arrive;
     for (auto const& node : members) {
         auto& member = as<DOM::Element>(*node);
         if (member.style_node_id() != no_style_node) {
             identities.unchecked_append(member.style_node_id());
             continue;
         }
-        // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
         if (member.is_connected())
-            release_waiting_children_holding(member, style_engine);
+            members_waiting_to_arrive.append(member);
     }
+    // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
+    for (auto const& member : members_waiting_to_arrive)
+        release_waiting_children_holding(member, style_engine);
     StyleEngineFFI::style_engine_set_top_layer_elements(document.style_computer().style_engine().host(), identities.span());
 }
 
@@ -2572,10 +2577,13 @@ static void detach_shared_compiled_style_sheet(SharedCompiledStyleSheet& sheet, 
 
 bool stop_sharing_compiled_style_sheet(StyleSheetState& sheet)
 {
-    auto* shared_compiled_style_sheet = sheet.shared_compiled_style_sheet();
-    if (!shared_compiled_style_sheet)
+    if (!sheet.shared_compiled_style_sheet())
         return false;
     flush_deferred_style_change_events_for_sheet(sheet);
+    RefPtr shared_compiled_style_sheet = sheet.shared_compiled_style_sheet();
+    // The flush stopped sharing the sheet already.
+    if (!shared_compiled_style_sheet)
+        return true;
     sheet.mark_compiled_style_sheet_unshareable();
     GC::RootVector<GC::Ref<DOM::Node>> owners;
     for (auto const& owner : sheet.owning_documents_or_shadow_roots())
@@ -2860,6 +2868,7 @@ static StyleComputer::NonAuthorStyleSheetsKey non_author_style_sheets_key(DOM::D
         .needs_mathml_and_svg_user_agent_style_sheets = document.needs_mathml_and_svg_user_agent_style_sheets(),
         .is_html_document = document.document_type() == DOM::Document::Type::HTML,
         .user_style_sheet = style_scope.m_user_style_sheet.ptr(),
+        .injected_user_style_sheets_version = style_scope.injected_user_style_sheets_version(),
     };
 }
 

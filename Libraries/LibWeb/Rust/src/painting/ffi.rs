@@ -280,42 +280,6 @@ pub extern "C" fn render_state_svg_geometry(
     true
 }
 
-#[repr(C)]
-pub struct FfiOptionalAffineTransform {
-    pub has_value: bool,
-    pub transform: svg_formatting_context::FfiAffineTransform,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_viewport_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> FfiOptionalAffineTransform {
-    read_arena(host, node_read(), slot, |arena, slot| {
-        let transform = if arena.paintable_row_is_populated(slot) {
-            crate::painting::paintable_geometry::committed_svg_viewport_transform(arena, slot)
-        } else {
-            None
-        };
-        FfiOptionalAffineTransform {
-            has_value: transform.is_some(),
-            transform: transform.unwrap_or_default(),
-        }
-    })
-}
-
-/// The transform an SVG element's box was laid out with: its own CSS transform about its transform origin, reduced to
-/// 2D, with a <use> element's x/y translation multiplied in.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_element_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> svg_formatting_context::FfiAffineTransform {
-    let mut geometry = svg_formatting_context::SvgGeometry::default();
-    render_state_svg_geometry(host, slot, &mut geometry);
-    geometry.local_transform
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_paintable_transform_reference_box(
     host: &DocumentHost,
@@ -656,8 +620,7 @@ pub extern "C" fn render_state_text_has_rendered_text(host: &DocumentHost, prima
 
 /// Whether the DOM text whose layout node is `primary` is on a line: one that holds rendered text of it, or one that a
 /// preserved newline in it ends with nothing on it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_lines(host: &DocumentHost, primary: NodeSlotId) -> bool {
+pub(crate) fn render_state_text_has_lines(host: &DocumentHost, primary: NodeSlotId) -> bool {
     read_arena(host, node_read(), primary, |arena, primary| {
         !InlineCursor::new(&arena.paintable_rows())
             .lines_of_text(primary)
@@ -666,12 +629,7 @@ pub extern "C" fn render_state_text_has_lines(host: &DocumentHost, primary: Node
 }
 
 /// The first and last DOM offsets on lines belonging to this text, including fragmentless preserved breaks.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_line_bounds(
-    host: &DocumentHost,
-    primary: NodeSlotId,
-    bounds: &mut FfiVisualLine,
-) -> bool {
+pub(crate) fn render_state_text_line_bounds(host: &DocumentHost, primary: NodeSlotId) -> Option<FfiVisualLine> {
     fn line_bounds(rows: &impl PaintRead, primary: NodeSlotId) -> Option<FfiVisualLine> {
         let lines = InlineCursor::new(rows).lines_of_text(primary);
         Some(FfiVisualLine {
@@ -687,16 +645,11 @@ pub extern "C" fn render_state_text_line_bounds(
             .is_empty()
             .then(|| line_bounds(rows, primary))
     });
-    let result = known.flatten().unwrap_or_else(|| {
+    known.flatten().unwrap_or_else(|| {
         read_arena(host, node_read(), primary, |arena, primary| {
             line_bounds(&arena.paintable_rows(), primary)
         })
-    });
-    if let Some(result) = result {
-        *bounds = result;
-        return true;
-    }
-    false
+    })
 }
 
 /// The caret position at the start of the first line of the DOM text whose layout node is `primary`, or at the end of

@@ -7,7 +7,6 @@
 use core::cell::{Cell, OnceCell};
 use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
-use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
@@ -1191,10 +1190,6 @@ impl EcmascriptFunctionObject {
         self.shared_data().formal_parameter_count()
     }
 
-    pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {
-        self.shared_data().parameter_binding_names()
-    }
-
     pub fn bytecode_executable(&self) -> Option<Gc<Executable>> {
         self.shared_data().executable()
     }
@@ -1353,7 +1348,10 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             }
 
-            caller = as_ecmascript_function_object(function);
+            // NB: Script never sees a caller of a realm whose frames it may not see.
+            if vm.realm_may_see_frame(vm.current_realm(), &frame) {
+                caller = as_ecmascript_function_object(function);
+            }
             ControlFlow::Break(())
         });
 
