@@ -81,6 +81,55 @@ jobs:
           echo "Qt plugins (Contents/PlugIns):"
           ls "${app_path}/Contents/PlugIns" || true
 
+      - name: Ad-hoc sign app bundle
+        run: |
+          set -uo pipefail
+          app_path="${{ github.workspace }}/Install/bundle/Ladybird.app"
+          if [[ ! -d "${app_path}" ]]; then
+            echo "ERROR: App bundle not found at ${app_path}"
+            exit 1
+          fi
+          # The build's "codesign --force --deep --options runtime" seal is broken: it
+          # leaves the main binary "Sealed Resources=none" and the kernel rejects helper
+          # posix_spawn (errno 85). Re-sign the whole bundle inside-out, ad-hoc, WITHOUT
+          # --options runtime. Hardened runtime triggers library-validation, which rejects
+          # ad-hoc nested dylibs (different Team IDs) and makes dyld abort on launch.
+          APP="${app_path}"
+          sign() {
+            codesign --force --timestamp=none --sign - "$1" 2>/dev/null || true
+          }
+          echo "=== 1. Sign nested dylibs in lib/ (ad-hoc, no runtime) ==="
+          find "${APP}/Contents/lib" -name "*.dylib" -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
+            sign "$f"
+          done
+          echo "=== 2. Sign nested dylibs in PlugIns/ (ad-hoc, no runtime) ==="
+          find "${APP}/Contents/PlugIns" -name "*.dylib" -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
+            sign "$f"
+          done
+          echo "=== 3. Sign Sparkle.framework (ad-hoc, no runtime) ==="
+          if [[ -d "${APP}/Contents/Frameworks/Sparkle.framework" ]]; then
+            sign "${APP}/Contents/Frameworks/Sparkle.framework"
+          fi
+          echo "=== 4. Sign helper binaries (ad-hoc, no runtime) ==="
+          for b in "${APP}/Contents/MacOS"/ladybird-*; do
+            [ -e "$b" ] || continue
+            sign "$b"
+          done
+          echo "=== 5. Sign main ladybird binary (ad-hoc, no runtime) ==="
+          sign "${APP}/Contents/MacOS/ladybird"
+          echo "=== 6. Sign the .app bundle itself (ad-hoc, no runtime) ==="
+          sign "${APP}"
+          echo "=== 7. Verify (hard gate) ==="
+          codesign -dv "${APP}/Contents/MacOS/ladybird" 2>&1 | grep -E "flags|Runtime|Sealed" || true
+          codesign -dv "${APP}" 2>&1 | grep -E "flags|Runtime|Sealed" || true
+          if ! codesign --verify --deep --strict "${APP}"; then
+            echo "ERROR: ad-hoc signature verification failed"
+            exit 1
+          fi
+          echo "Ad-hoc signature verified."
+          echo "=== 8. Gatekeeper assess (record only; ad-hoc apps are rejected, which is expected) ==="
+          spctl --assess --type exec --path "${APP}" || true
+
       - name: Create DMG
         run: |
           set -euo pipefail
