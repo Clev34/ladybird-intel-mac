@@ -12,12 +12,13 @@ use std::ffi::c_void;
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
+use super::action::{self, ActionState};
 use super::alarms::{self, ExtensionAlarms};
 use super::api;
 use super::content_scripts::{ContentScriptInjection, ContentScripts};
 use super::extension_files::FileReader;
 use super::installed::InstallPrompt;
-use super::manifest::RunAt;
+use super::manifest::{ContentScriptWorld, RunAt};
 use super::permission_text;
 use super::popup;
 use super::registry::{
@@ -39,8 +40,7 @@ pub struct FfiExtension {
     extension: Extension,
     base_url: String,
     background_page_url_path: Option<String>,
-    /// The title and the path of the extension URL of the icon of the extension's toolbar button, see toolbar.rs.
-    action_title: String,
+    /// The path of the extension URL of the icon of the extension's toolbar button, see toolbar.rs.
     action_icon_url_path: Option<String>,
     /// The storage of the extension, if it may use storage.
     storage: Option<ExtensionStorage>,
@@ -53,6 +53,8 @@ pub struct FfiExtension {
     /// What the extension may see of tabs and open in them.
     tabs: TabAccess,
     content_scripts: ContentScripts,
+    /// What the extension's toolbar button shows, if it has one.
+    action: Option<ActionState>,
 }
 
 /// Text that an extension controls, as the browser prints it to the terminal: on one line, without control characters.
@@ -213,7 +215,6 @@ pub unsafe extern "C" fn web_extensions_registry_did_deliver_install_event(
 fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut FfiExtension {
     let background_page_url_path = extension.background_page_url_path();
     let base_url = extension.base_url();
-    let action_title = toolbar::action_title(&extension.manifest, extension.display_name());
     let action_icon_url_path =
         toolbar::action_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
     let storage = api::has_permission(&extension, "storage").then(|| {
@@ -227,11 +228,11 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
     let web_navigation = api::has_permission(&extension, "webNavigation").then(WebNavigationListeners::default);
     let tabs = TabAccess::new(&extension.manifest, extension.flavor, &extension.uuid);
     let content_scripts = ContentScripts::new(&extension.content_scripts);
+    let action = ActionState::new(&extension);
     Box::into_raw(Box::new(FfiExtension {
         extension,
         base_url,
         background_page_url_path,
-        action_title,
         action_icon_url_path,
         storage,
         web_requests,
@@ -239,6 +240,7 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         web_navigation,
         tabs,
         content_scripts,
+        action,
     }))
 }
 
@@ -645,8 +647,6 @@ pub struct FfiExtensionInfo {
     pub background_page_url_path: FfiBytes,
     pub background_is_persistent: bool,
     pub has_browser_action: bool,
-    /// The title of the extension's toolbar button, see toolbar.rs.
-    pub action_title: FfiBytes,
     /// The path of the extension URL of the icon that the extension's toolbar button shows, or empty if it has none.
     pub action_icon_url_path: FfiBytes,
     pub uses_web_requests: bool,
@@ -680,7 +680,6 @@ pub unsafe extern "C" fn web_extensions_extension_info(extension: &FfiExtension)
                 .as_ref()
                 .is_some_and(|background| background.is_persistent()),
             has_browser_action: inner.manifest.browser_action.is_some(),
-            action_title: bytes(&extension.action_title),
             action_icon_url_path: bytes(extension.action_icon_url_path.as_deref().unwrap_or("")),
             uses_web_requests: extension.web_requests.is_some(),
             uses_web_navigation: extension.web_navigation.is_some(),
@@ -1745,7 +1744,7 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
 }
 
 /// Calls `on_file` with each file of the content scripts of the extension that goes into the document with the URL, with
-/// when it goes in, its path, and its contents, see
+/// when it goes in, whether it runs in the world of the page, its path, and its contents, see
 /// content_scripts::ContentScripts::for_each_file_of_document(). An empty `principal_url` is none.
 ///
 /// # Safety
@@ -1761,6 +1760,7 @@ pub unsafe extern "C" fn web_extensions_extension_content_scripts_of_document(
     on_file: unsafe extern "C" fn(
         ctx: *mut c_void,
         injection: ContentScriptInjection,
+        is_in_main_world: bool,
         path: FfiBytes,
         contents: FfiBytes,
     ),
@@ -1774,13 +1774,13 @@ pub unsafe extern "C" fn web_extensions_extension_content_scripts_of_document(
             &url,
             principal_url,
             is_top_level,
-            |injection, file| {
+            |injection, world, file| {
                 let (path, contents) = (
                     FfiBytes::from_slice(file.path.as_bytes()),
                     FfiBytes::from_slice(file.contents.as_bytes()),
                 );
                 // SAFETY: The caller passes a callback for `ctx`.
-                unsafe { on_file(ctx, injection, path, contents) };
+                unsafe { on_file(ctx, injection, world == ContentScriptWorld::Main, path, contents) };
             },
         );
     });
@@ -1826,6 +1826,164 @@ pub unsafe extern "C" fn web_extensions_extension_may_inject_into(
         let principal_url = (!principal_url.is_empty()).then_some(principal_url.as_str());
         extension.tabs.may_inject_into(&url, principal_url, match_about_blank)
     })
+}
+
+/// What the toolbar button of an extension shows for a tab, see action::ActionState::resolved(). Its texts are as the UI
+/// may show them, and its icon is the one that the extension set, if it set one, as pixels of RGBA, four bytes each.
+#[repr(C)]
+pub struct FfiActionState {
+    pub title: FfiBytes,
+    pub badge_text: FfiBytes,
+    pub badge_background_color: [u8; 4],
+    pub badge_text_color: [u8; 4],
+    pub enabled: bool,
+    /// Empty if a click on the button opens no popup.
+    pub popup_url_path: FfiBytes,
+    /// Whether the popup is one that the extension set, rather than that of the manifest.
+    pub popup_is_set: bool,
+    /// 0 if the extension set no icon.
+    pub icon_serial: u64,
+    pub icon_width: u32,
+    pub icon_height: u32,
+    pub icon_rgba: FfiBytes,
+}
+
+/// Runs a request of the action API of a page of the extension, and calls `on_answer` with its result or its error,
+/// and with whether what the button shows may have changed. `tab_ids` are the tabs that the extension sees.
+///
+/// # Safety
+/// `extension` must be live, the strings must lend their bytes for the call, `tab_ids` must point to `tab_count` IDs,
+/// and `on_answer` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_handle_action_request(
+    extension: &mut FfiExtension,
+    namespace: FfiBytes,
+    function: FfiBytes,
+    arguments_json: FfiBytes,
+    tab_ids: *const u64,
+    tab_count: usize,
+    ctx: *mut c_void,
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, is_error: bool, changed: bool, string: FfiBytes),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes and the IDs.
+        let (namespace, function, arguments_json, tab_ids) = unsafe {
+            (
+                namespace.to_string_lossy(),
+                function.to_string_lossy(),
+                arguments_json.to_string_lossy(),
+                ak::slice_from_raw_parts(tab_ids, tab_count),
+            )
+        };
+        let outcome = match (
+            &mut extension.action,
+            api::read_arguments(&namespace, &function, &arguments_json),
+        ) {
+            (None, _) => Err(format!("The extension has no {namespace} API")),
+            (_, Err(error)) => Err(error),
+            (Some(state), Ok(arguments)) => state.handle(
+                &extension.extension,
+                action::Request {
+                    namespace: &namespace,
+                    function: &function,
+                    arguments: &arguments,
+                    tab_ids,
+                },
+            ),
+        };
+        let (is_error, changed, string) = match outcome {
+            Ok(outcome) => (false, outcome.changed, outcome.result.to_string()),
+            Err(error) => (true, false, error),
+        };
+        // SAFETY: The caller passes a callback for `ctx`.
+        unsafe { on_answer(ctx, is_error, changed, FfiBytes::from_slice(string.as_bytes())) };
+    });
+}
+
+/// Calls `on_state` with what the toolbar button of the extension shows for the tab, or for a tab without values of its
+/// own if `has_tab` is false, if the extension has a toolbar button.
+///
+/// # Safety
+/// `extension` must be live, and `on_state` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_state(
+    extension: &FfiExtension,
+    has_tab: bool,
+    tab_id: u64,
+    ctx: *mut c_void,
+    on_state: unsafe extern "C" fn(ctx: *mut c_void, state: &FfiActionState),
+) {
+    abort_on_panic(|| {
+        let Some(state) = &extension.action else {
+            return;
+        };
+        let tab_id = has_tab.then_some(tab_id);
+        let resolved = state.resolved(tab_id);
+        let shown = state.shown(tab_id);
+        let icon = resolved.icon;
+        let ffi_state = FfiActionState {
+            title: FfiBytes::from_slice(shown.title.as_bytes()),
+            badge_text: FfiBytes::from_slice(shown.badge_text.as_bytes()),
+            badge_background_color: resolved.badge_background_color,
+            badge_text_color: resolved.badge_text_color,
+            enabled: resolved.enabled,
+            popup_url_path: FfiBytes::from_slice(resolved.popup_url_path.unwrap_or_default().as_bytes()),
+            popup_is_set: resolved.popup_is_set,
+            icon_serial: icon.map_or(0, |icon| icon.serial),
+            icon_width: icon.map_or(0, |icon| icon.width),
+            icon_height: icon.map_or(0, |icon| icon.height),
+            icon_rgba: FfiBytes::from_slice(icon.map_or(&[][..], |icon| &icon.rgba)),
+        };
+        // SAFETY: The caller passes a callback for `ctx`.
+        unsafe { on_state(ctx, &ffi_state) };
+    });
+}
+
+/// Calls `on_namespace` with the name of the API of the extension's toolbar button, if it has one.
+///
+/// # Safety
+/// `extension` must be live, and `on_namespace` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_namespace(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_namespace: OnString,
+) {
+    abort_on_panic(|| {
+        if let Some(state) = &extension.action {
+            report(ctx, on_namespace, state.namespace());
+        }
+    });
+}
+
+/// Calls `on_tab` with the ID of each tab for which the toolbar button of the extension has values of its own.
+///
+/// # Safety
+/// `extension` must be live, and `on_tab` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_tabs(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_tab: unsafe extern "C" fn(ctx: *mut c_void, tab_id: u64),
+) {
+    abort_on_panic(|| {
+        let Some(state) = &extension.action else {
+            return;
+        };
+        for tab_id in state.tabs_with_values() {
+            // SAFETY: The caller passes a callback for `ctx`.
+            unsafe { on_tab(ctx, tab_id) };
+        }
+    });
+}
+
+/// Forgets the values of the toolbar button of the extension for the tab, and returns whether it had any.
+///
+/// # Safety
+/// `extension` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_clear_action_tab(extension: &mut FfiExtension, tab_id: u64) -> bool {
+    abort_on_panic(|| extension.action.as_mut().is_some_and(|state| state.clear_tab(tab_id)))
 }
 
 #[cfg(test)]

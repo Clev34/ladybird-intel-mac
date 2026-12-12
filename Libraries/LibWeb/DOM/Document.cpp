@@ -73,7 +73,6 @@
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
 #include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/OpacityValueStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
@@ -204,7 +203,7 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
-#include <LibWeb/Layout/TreeBuilder.h>
+#include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
@@ -1107,7 +1106,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     m_style_scope.visit_edges(visitor);
-    m_paint_timing_state.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
     m_live_ranges.visit_edges(visitor);
     visitor.visit(m_web_extension_contexts);
@@ -1861,7 +1859,7 @@ bool Document::body_background_propagates_to_canvas(Layout::BegunRead const& rea
     // [...] if the computed value of 'background-image' on the root element is none and its 'background-color' is
     // transparent, user agents must instead propagate the computed values of the background properties from that
     // element's first HTML BODY or XHTML body child element.
-    if (html_layout_node && (html_layout_node->background_color().alpha() || any_of(html_layout_node->background_images(), [](auto const& image) { return image; })))
+    if (html_layout_node && (html_layout_node->background_color().alpha() || html_layout_node->has_background_image()))
         return false;
     auto* body_element = body();
     auto* body_layout_node = body_element ? body_element->unsafe_layout_node(read) : nullptr;

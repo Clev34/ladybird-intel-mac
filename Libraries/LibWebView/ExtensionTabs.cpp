@@ -15,6 +15,7 @@
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -264,6 +265,8 @@ static void when_active(ViewImplementation& view, Function<void(ViewImplementati
 void view_did_become_active(ViewImplementation const& view)
 {
     settle_awaited_activations(view);
+    if (s_an_extension_is_loaded)
+        ExtensionActions::tab_did_become_shown(view.view_id());
     if (!s_an_extension_is_loaded || !tab_states().contains(view.view_id()))
         return;
     auto arguments = MUST(String::formatted("[{{\"tabId\":{},\"windowId\":{}}}]", view.view_id(), window_id));
@@ -285,6 +288,19 @@ void view_will_close(ViewImplementation const& view)
             return arguments;
         });
     });
+}
+
+Vector<u64> tab_ids()
+{
+    Vector<u64> ids;
+    for (auto const* view : tab_views())
+        ids.append(view->view_id());
+    return ids;
+}
+
+String tab_json(Extension const& extension, ViewImplementation const& tab)
+{
+    return extension.tab_json(tab_of(tab));
 }
 
 Optional<String> tab_json_of_page(Extension const& extension, WebContentPage const& page)
