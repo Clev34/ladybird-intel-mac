@@ -60,6 +60,7 @@ runs:
       env:
         CCACHE_DIR: ${{ inputs.ccache_path }}
       run: |
+          if ! command -v ccache >/dev/null 2>&1; then echo "ccache not installed on this runner; skipping compiler-cache housekeeping"; exit 0; fi
           ccache -M 0
 
           # Reset all ccache modification dates to a known epoch. This provides a baseline that we can prune against.

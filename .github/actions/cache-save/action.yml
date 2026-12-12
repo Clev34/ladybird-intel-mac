@@ -33,6 +33,7 @@ runs:
       env:
         CCACHE_DIR: ${{ inputs.ccache_path }}
       run: |
+        if ! command -v ccache >/dev/null 2>&1; then echo "ccache not installed on this runner; skipping compiler-cache housekeeping"; exit 0; fi
         ccache --evict-older-than=1d
 
     - name: 'Compiler Cache'
@@ -47,6 +48,7 @@ runs:
       env:
         CCACHE_DIR: ${{ inputs.ccache_path }}
       run: |
+        if ! command -v ccache >/dev/null 2>&1; then echo "ccache not installed on this runner; skipping compiler-cache housekeeping"; exit 0; fi
         ccache -s
 
     # Stopping the server gives its in-flight requests up to 10 seconds to finish, and prints the stats for the job's
