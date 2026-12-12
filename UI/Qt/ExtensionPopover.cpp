@@ -6,9 +6,11 @@
 
 #include <AK/HashMap.h>
 #include <AK/TemporaryChange.h>
+#include <LibGfx/Bitmap.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/Icon.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
@@ -16,9 +18,12 @@
 #include <UI/Qt/WindowScreenObserver.h>
 
 #include <QFrame>
+#include <QIcon>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPixmap>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -43,9 +48,29 @@ Vector<Hub::ExtensionAction> const& extension_actions()
     return actions();
 }
 
-void set_extension_actions(Vector<Hub::ExtensionAction> new_actions)
+static bool s_has_loaded_extensions = false;
+
+void set_extension_actions(Vector<Hub::ExtensionAction> new_actions, bool has_loaded_extensions)
 {
     actions() = move(new_actions);
+    s_has_loaded_extensions = has_loaded_extensions;
+}
+
+bool has_loaded_extensions()
+{
+    return s_has_loaded_extensions;
+}
+
+QIcon icon_of_extension_action(Hub::ExtensionAction const& action)
+{
+    if (!action.icon.has_value() || !action.icon->is_valid())
+        return {};
+    auto const& bitmap = *action.icon->bitmap();
+    // NB: The image only borrows the pixels of the bitmap, so the pixmap copies them.
+    auto image = image_borrowing_bitmap(bitmap);
+    if (image.isNull())
+        return {};
+    return QIcon(QPixmap::fromImage(image));
 }
 
 static HashMap<u64, ExtensionPopover*>& popovers()

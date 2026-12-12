@@ -186,17 +186,6 @@ pub extern "C" fn layout_row_bound_to_style_node(host: &DocumentHost, read: &Beg
         .unwrap_or(NodeSlotId::INVALID)
 }
 
-/// Whether a row of `host`'s document may make an element contentful, as paint timing defines it: by holding text that
-/// is not all white space or replaced content, or by observing an image its style holds. It errs towards yes, as the
-/// rows do not say whether an image is available, and it makes no layout node. It follows `is_contentful()` of
-/// PaintTiming.cpp.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_rows_may_be_contentful(host: &DocumentHost, read: &BegunRead) -> bool {
-    // NB: The rows come first, as bringing them up to date may give a row its image observers.
-    let rows = rows(host, read);
-    !host.host_tables().image_observer_sets.borrow().is_empty() || rows.any_row_may_be_contentful()
-}
-
 /// Whether a text row of `host`'s document may have been given new rendered text since paint timing last took the text
 /// rows, which it answers without asking the render state: it errs towards yes while a frame flies.
 #[unsafe(no_mangle)]
@@ -340,10 +329,37 @@ pub extern "C" fn layout_row_paintable_layout_node_shell(
     shell_of(host, read, populated.then_some(slot))
 }
 
+/// The z-index a box paints at, where it has one that applies; the boxes of the top layer have the highest.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_is_chrome_mirrored(host: &DocumentHost, slot: NodeSlotId) -> bool {
+pub extern "C" fn layout_row_effective_z_index(host: &DocumentHost, id: NodeSlotId, z_index: &mut i32) -> bool {
     read_rows(host, |rows| {
-        crate::painting::chrome_geometry::is_chrome_mirrored(rows, slot)
+        match crate::painting::style_queries::effective_z_index(rows, id) {
+            Some(value) => {
+                *z_index = value;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_order_for_painting(host: &DocumentHost, id: NodeSlotId) -> i32 {
+    read_rows(host, |rows| crate::painting::paint_order::order_for_painting(rows, id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_alters_what_it_paints(host: &DocumentHost, id: NodeSlotId) -> bool {
+    read_rows(host, |rows| {
+        rows.node_style_if_live(id)
+            .is_some_and(crate::painting::style_queries::alters_what_it_paints)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_establishes_stacking_context(host: &DocumentHost, id: NodeSlotId) -> bool {
+    read_rows(host, |rows| {
+        crate::painting::style_queries::establishes_stacking_context(rows, id)
     })
 }
 

@@ -24,6 +24,10 @@ struct ContentScriptFile {
 struct ContentScriptsOfExtension {
     // The host of the extension's URLs, which names the wrapper world that the scripts run in.
     String extension_uuid;
+    // The load of the extension that the scripts are of. The scripts of each load run in a world of their own, so that
+    // those of a load that was replaced cannot use the API of the load that replaced it.
+    // NB: It has no default, so that each place that makes the struct with designated initializers has to name it.
+    u64 extension_load_serial;
     // What the API of the scripts needs from its start, as JSON.
     String api_bootstrap_json;
     // The style sheets, which go in before any DOM is built.
@@ -50,11 +54,21 @@ enum class ContentInjectionTime : u8 {
     DocumentIdle,
 };
 
+// What an injection did in a document.
+enum class ContentInjectionOutcome : u8 {
+    Done,
+    // The script threw.
+    Threw,
+    // The document went away or stopped being active before the injection.
+    DocumentWentAway,
+};
+
 // A script or a style sheet that an extension puts into a document, or a style sheet that it takes out of it.
 struct ContentInjection {
     ContentInjectionKind kind { ContentInjectionKind::Script };
     // As for ContentScriptsOfExtension.
     String extension_uuid;
+    u64 extension_load_serial;
     String api_bootstrap_json;
     // The extension URL that names the script in its errors.
     String url;

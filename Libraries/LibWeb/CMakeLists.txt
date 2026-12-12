@@ -94,7 +94,6 @@ set(SOURCES
     CSS/Parser/RuleContext.cpp
     CSS/Parser/SelectorParsing.cpp
     CSS/Resolution.cpp
-    CSS/ResolvedTransform.cpp
     CSS/Screen.cpp
     CSS/ScrollStateContainerQuery.cpp
     CSS/Selector.cpp
@@ -265,8 +264,6 @@ set(SOURCES
     HTML/CustomElements/CustomElementDefinition.cpp
     HTML/CustomElements/CustomElementAlgorithms.cpp
     HTML/CustomElements/CustomElementName.cpp
-    HTML/CustomElements/CustomElementReactionNames.cpp
-    HTML/CustomElements/CustomElementReactions.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/CustomElements/CustomStateSet.cpp
     HTML/DecodedImageData.cpp
@@ -391,7 +388,6 @@ set(SOURCES
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
     HTML/SubmitEvent.cpp
-    HTML/SupportedImageTypes.cpp
     HTML/SyntaxHighlighter/SyntaxHighlighter.cpp
     HTML/TagNames.cpp
     HTML/TextTrack.cpp
@@ -429,8 +425,6 @@ set(SOURCES
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
     LargestContentfulPaint/LargestContentfulPaint.cpp
-    Layout/Box.cpp
-    Layout/ImageProvider.cpp
     Layout/LayoutRustBridge.cpp
     Layout/Node.cpp
     Layout/NodeArena.cpp
@@ -471,18 +465,14 @@ set(SOURCES
     Page/ScreenWakeLockHandle.cpp
     PaintTiming/PaintTiming.cpp
     PaintTiming/PerformancePaintTiming.cpp
-    Painting/Blending.cpp
     Painting/BoxViews.cpp
     Painting/PaintFacts.cpp
-    Painting/ChromeWidget.cpp
     Painting/DocumentPaintState.cpp
     Painting/HitTestQuery.cpp
     Painting/HitTestResult.cpp
     Painting/PaintingRustBridge.cpp
-    Painting/ResizeHandle.cpp
     Painting/Scrolling.cpp
     Painting/ScrollSnap.cpp
-    Painting/SvgPaintResources.cpp
     PermissionsAPI/Permissions.cpp
     PermissionsAPI/PermissionStore.cpp
     PictureInPicture/PictureInPictureController.cpp

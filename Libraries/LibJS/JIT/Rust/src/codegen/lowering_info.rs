@@ -520,7 +520,9 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::LoadElementsLength => plain,
         // The object's elements.
         Op::LoadElementsCapacity | Op::AppendElement => plain.with_temps(1),
-        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration => plain.saving_registers(),
+        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
+            plain.saving_registers()
+        }
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
         Op::StoreArrayIteratorIndex | Op::FinishArrayIterator => plain,
         Op::LoadGeneratorCompletionType | Op::LoadGeneratorCompletionValue => plain,
@@ -575,6 +577,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::Int32OrBoolean
         | BranchCondition::Double
         | BranchCondition::String
+        | BranchCondition::HtmlDdaObject
         | BranchCondition::ResolvedString => plain,
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
@@ -582,6 +585,8 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::ElementsKind(_) => plain.with_temps(1),
         // The array's prototypes.
         BranchCondition::HoleFillableArray => plain.with_temps(1),
+        // The tag of an operand, with a bit set.
+        BranchCondition::IdentityComparable => plain.with_temps(1),
         // The object's prototypes.
         BranchCondition::PlainArrayPrototypeChain => plain.with_temps(1),
         // The object's shape.
@@ -593,7 +598,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         // The environment's shape and the binding's index.
         BranchCondition::NextBindingOfShape { .. } => plain.with_temps(2),
         // The object, the property iterator cache, and a temp.
-        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(3),
+        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
     }
 }
 

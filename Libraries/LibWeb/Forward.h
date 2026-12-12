@@ -84,8 +84,6 @@ class NavigablePresenter;
 namespace Web::Painting {
 
 class BackingStore;
-class ChromeWidget;
-class ChromeWidgetRegistry;
 enum class PaintCommandCacheMode : u8;
 struct GradientPaintStyle;
 struct PatternPaintStyle;
@@ -488,7 +486,6 @@ enum class QuirksMode;
 enum class SetNeedsLayoutReason;
 enum class UpdateLayoutReason;
 
-using HTMLSerializationOptions = Bindings::GetHTMLOptions;
 using ShadowRootMode = Bindings::ShadowRootMode;
 using SlotAssignmentMode = Bindings::SlotAssignmentMode;
 
@@ -831,8 +828,6 @@ enum class FfiTextCaretMovement : u8;
 
 namespace Web::Layout {
 
-class ImageProvider;
-class Box;
 class ForcedReadScope;
 class Node;
 class NodeArena;
@@ -902,7 +897,6 @@ class PerformancePaintTiming;
 namespace Web::Painting {
 
 class BoxViewRepaintAccess;
-class DocumentPaintState;
 
 }
 

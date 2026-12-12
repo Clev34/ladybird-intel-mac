@@ -11,17 +11,15 @@
 //! extension, its storage and its permissions are bound to that path (see extension_uuids.rs), so they stay the same
 //! across updates. A list of what is installed is kept next to the packages.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use libwebcommon_rust::web_extensions::match_pattern::MatchPattern;
-
 use super::extension_uuids::{generate_uuid, is_valid_uuid};
-use super::manifest::{Manifest, is_valid_extension_id};
+use super::manifest::{MAX_VERSION_LENGTH, Manifest, is_valid_extension_id};
+use super::permission_text::{Grants, PermissionGroup, describe_permissions, describe_update, has_all_websites};
 use super::profile_files::{self, MissingDirectory};
-use super::ui_text::{MAX_NAME_LENGTH, escape_ui_text, sanitize_ui_text};
+use super::ui_text::{MAX_NAME_LENGTH, sanitize_ui_text};
 
 /// The file that lists the installed extensions, in the directory of the profile's extensions.
 pub const LIST_FILE_NAME: &str = "InstalledExtensions.json";
@@ -49,6 +47,9 @@ pub struct InstalledExtension {
     /// Whether the extension has not loaded since it was installed, so that it is told it was installed when it first
     /// loads, even if that is at the next start.
     pub first_load_pending: bool,
+    /// The version that last ran before the extension was updated, if the update has not loaded since, so that it is
+    /// told it was updated when it first loads, even if that is at the next start.
+    pub previous_version: Option<String>,
 }
 
 impl InstalledExtension {
@@ -63,6 +64,7 @@ impl InstalledExtension {
             "updateTime": self.update_time,
             "removed": self.removed,
             "firstLoadPending": self.first_load_pending,
+            "previousVersion": self.previous_version,
         })
     }
 
@@ -97,16 +99,24 @@ impl InstalledExtension {
             }
         }
         let text = |value: &Value| value.as_str().map(str::to_owned);
+        let optional_text = |value: &Value| match value {
+            Value::Null => Some(None),
+            value => value.as_str().map(|text| Some(text.to_owned())),
+        };
         let name = field(object, &id, "name", text, id.clone())?;
         let version = field(object, &id, "version", text, String::new())?;
+        // NB: The versions are kept as the manifests have them, as the extension is told them, and are made fit to show
+        //     where they are shown. One longer than a manifest may have is not told.
+        let is_version = |version: &String| version.len() <= MAX_VERSION_LENGTH;
         Ok(Self {
             name: sanitize_ui_text(&name, MAX_NAME_LENGTH),
-            version: sanitize_ui_text(&version, MAX_NAME_LENGTH),
+            version: Some(version).filter(is_version).unwrap_or_default(),
             enabled: field(object, &id, "enabled", Value::as_bool, true)?,
             install_time: field(object, &id, "installTime", Value::as_u64, 0)?,
             update_time: field(object, &id, "updateTime", Value::as_u64, 0)?,
             removed: field(object, &id, "removed", Value::as_bool, false)?,
             first_load_pending: field(object, &id, "firstLoadPending", Value::as_bool, false)?,
+            previous_version: field(object, &id, "previousVersion", optional_text, None)?.filter(is_version),
             id,
             uuid,
         })
@@ -123,108 +133,96 @@ pub struct InstallPrompt {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// The APIs that the extension may use, such as "storage" or "webRequest".
-    pub api_permissions: Vec<String>,
-    /// The match patterns of the sites whose pages the extension may read and change, all of them, the broadest first.
-    pub hosts: Vec<String>,
+    /// What the extension may do, or for an update, what it may do that the installed version could not.
+    pub groups: Vec<PermissionGroup>,
+    /// For an update, what the installed version could do too.
+    pub kept_groups: Vec<PermissionGroup>,
     /// Whether the extension may read and change the pages of all websites.
     pub all_websites: bool,
     /// The version that is installed now, if this updates an installed extension.
     pub installed_version: Option<String>,
+    /// Whether the extension replaces one with the same ID that is loaded from a directory, as for development, whose
+    /// data is deleted.
+    pub replaces_folder_copy: bool,
 }
 
-/// How an extension uses a match pattern, which decides what the pattern grants.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PatternUse {
-    /// A host permission grants every page of each host that it matches, whatever the path.
-    HostPermission,
-    /// A content script runs only in the pages whose URL the pattern matches, its path included.
-    ContentScript,
+/// The text of the install prompt, other than what the extension may do, which the browser's UI lays out.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstallPromptText {
+    pub title: String,
+    pub version_line: String,
+    /// What comes before the groups of what the extension may do, or what an update adds.
+    pub intro: String,
+    /// What comes before the groups of what an update keeps, if it keeps anything.
+    pub kept_intro: Option<String>,
+    pub notice: &'static str,
 }
 
-// Whether the pattern, as the extension uses it, reaches every website, which is any page of any http or https host.
-fn covers_all_websites(pattern: &str, pattern_use: PatternUse) -> bool {
-    let Ok(pattern) = MatchPattern::parse(pattern) else {
-        return false;
-    };
-    ["http", "https"].into_iter().any(|scheme| match pattern_use {
-        PatternUse::HostPermission => pattern.matches_every_host_with_scheme(scheme),
-        PatternUse::ContentScript => pattern.matches_all_urls_with_scheme(scheme),
-    })
+impl InstallPrompt {
+    pub fn text(&self) -> InstallPromptText {
+        let version = sanitize_ui_text(&self.version, MAX_NAME_LENGTH);
+        let (title, version_line, intro) = match &self.installed_version {
+            Some(installed_version) => (
+                format!("Update \u{201c}{}\u{201d}?", self.name),
+                format!(
+                    "Version {} to {version}",
+                    sanitize_ui_text(installed_version, MAX_NAME_LENGTH)
+                ),
+                if self.groups.is_empty() {
+                    "No new permissions."
+                } else {
+                    "New in this version:"
+                },
+            ),
+            None => (
+                format!("Add \u{201c}{}\u{201d}?", self.name),
+                format!("Version {version}"),
+                if self.groups.is_empty() {
+                    "No permissions needed."
+                } else {
+                    "It can:"
+                },
+            ),
+        };
+        InstallPromptText {
+            title,
+            version_line,
+            intro: intro.to_owned(),
+            kept_intro: (!self.kept_groups.is_empty()).then(|| "Already allowed".to_owned()),
+            notice: if self.installed_version.is_some() {
+                "Ladybird can\u{2019}t verify this extension. Update it only if you trust its source."
+            } else {
+                "Ladybird can\u{2019}t verify this extension. Add it only if you trust its source."
+            },
+        }
+    }
 }
 
-// How much a match pattern covers, lowest for the broadest, so that the prompt lists those first: all URLs, then all
-// websites, then every host of a scheme, then a domain with all its subdomains, the shorter domain first, then single
-// hosts.
-fn breadth_of_pattern(pattern: &str) -> (u8, usize) {
-    // NB: "<all_urls>" also matches URLs of other schemes than those of websites, as file: URLs.
-    if pattern == "<all_urls>" {
-        return (0, 0);
-    }
-    if covers_all_websites(pattern, PatternUse::ContentScript) {
-        return (0, 1);
-    }
-    let host = pattern
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
-        .unwrap_or_default();
-    if host == "*" {
-        return (1, 0);
-    }
-    match host.strip_prefix("*.") {
-        Some(domain) => (2, domain.split('.').count()),
-        None => (3, 0),
-    }
-}
-
-/// The most permissions and match patterns that an install prompt shows, together.
+/// The most lines of what an extension may do that an install prompt shows, together.
 pub const MAX_PROMPT_ENTRIES: usize = 4096;
-/// The most bytes of text of the permissions and match patterns that an install prompt shows, together.
+/// The most bytes of text of what an extension may do that an install prompt shows, together.
 pub const MAX_PROMPT_TEXT_LENGTH: usize = 256 * 1024;
 
 /// The prompt for the install of the extension with the manifest, given the extension of the same ID that is installed,
-/// if any. The hosts are those of the host permissions and those that content scripts run on, since a content script
-/// can read and change the pages it runs in. An extension that asks for more than a prompt shows is refused, as the
-/// user would not see all that they accept.
+/// if any, and what that one was granted, if it is known. An update that asks for more than the installed version is told
+/// apart, and one whose installed version is not known is told in full, as new. An extension that asks for more than a
+/// prompt shows is refused, as the user would not see all that they accept.
 pub fn install_prompt(
     id: &str,
     display_name: &str,
     manifest: &Manifest,
     installed: Option<&InstalledExtension>,
+    installed_grants: Option<&Grants>,
 ) -> Result<InstallPrompt, String> {
-    // NB: What the extension asks for is told apart as the manifest has it, and each is shown in full, so that no two
-    //     look like one.
-    let mut seen_permissions = HashSet::new();
-    let api_permissions: Vec<String> = manifest
-        .permissions
-        .api
-        .iter()
-        .filter(|permission| seen_permissions.insert(permission.as_str()))
-        .map(|permission| escape_ui_text(permission))
-        .collect();
-    let mut all_websites = false;
-    let mut seen_hosts = HashSet::new();
-    let mut hosts = Vec::new();
-    let host_permissions = manifest
-        .permissions
-        .hosts
-        .iter()
-        .map(|pattern| (pattern, PatternUse::HostPermission));
-    let content_script_patterns = manifest
-        .content_scripts
-        .iter()
-        .flat_map(|entry| entry.matches.iter())
-        .map(|pattern| (pattern, PatternUse::ContentScript));
-    for (pattern, pattern_use) in host_permissions.chain(content_script_patterns) {
-        all_websites |= covers_all_websites(pattern, pattern_use);
-        if seen_hosts.insert(pattern.as_str()) {
-            hosts.push(pattern.as_str());
-        }
-    }
-    hosts.sort_by(|a, b| breadth_of_pattern(a).cmp(&breadth_of_pattern(b)).then_with(|| a.cmp(b)));
-    let hosts: Vec<String> = hosts.into_iter().map(escape_ui_text).collect();
-    let text_length: usize = api_permissions.iter().chain(&hosts).map(String::len).sum();
-    if api_permissions.len() + hosts.len() > MAX_PROMPT_ENTRIES || text_length > MAX_PROMPT_TEXT_LENGTH {
+    let groups = describe_permissions(manifest);
+    let all_websites = has_all_websites(&groups);
+    let (groups, kept_groups) = match (installed, installed_grants) {
+        (Some(_), Some(installed_grants)) => describe_update(&Grants::of_manifest(manifest), installed_grants),
+        _ => (groups, Vec::new()),
+    };
+    let lines = || groups.iter().chain(&kept_groups).flat_map(|group| group.lines.iter());
+    let text_length: usize = lines().map(String::len).sum();
+    if lines().count() > MAX_PROMPT_ENTRIES || text_length > MAX_PROMPT_TEXT_LENGTH {
         return Err(format!(
             "{display_name} asks for more permissions and sites than can be shown before it is installed, so it was \
              not installed"
@@ -233,11 +231,14 @@ pub fn install_prompt(
     Ok(InstallPrompt {
         id: id.to_owned(),
         name: display_name.to_owned(),
-        version: sanitize_ui_text(&manifest.version, MAX_NAME_LENGTH),
-        api_permissions,
-        hosts,
+        // NB: The version is kept as the manifest has it, as the extension is told it, and is made fit to show where it
+        //     is shown.
+        version: manifest.version.clone(),
+        groups,
+        kept_groups,
         all_websites,
         installed_version: installed.map(|installed| installed.version.clone()),
+        replaces_folder_copy: false,
     })
 }
 
@@ -282,7 +283,7 @@ pub struct InstalledExtensions {
     entries: Result<Vec<InstalledExtension>, String>,
     // NB: Tests make the list fail to be written this way, as no file permission stops every user from writing it.
     #[cfg(test)]
-    fail_list_writes: bool,
+    pub(crate) fail_list_writes: bool,
 }
 
 impl InstalledExtensions {
@@ -331,8 +332,10 @@ impl InstalledExtensions {
         directory.join(LIST_FILE_NAME)
     }
 
-    // Reads the list, and gives what it skips as it is in the file, for update() to write back unchanged, as the package,
-    // the UUID and the storage of an entry that is skipped are kept for it.
+    // Reads the list, and gives the entries that it skips as not valid as they are in the file, for update() to write
+    // back unchanged, as the package, the UUID and the storage of such an entry are kept for it. So is one that names
+    // the UUID of an entry before it for another ID, as one of the two is damaged. An entry for an extension that is
+    // listed already is dropped, so that it never takes the place of the one that is listed first.
     fn read(
         directory: &Path,
         warnings: &mut Vec<String>,
@@ -353,13 +356,18 @@ impl InstalledExtensions {
         let mut entries: Vec<InstalledExtension> = Vec::new();
         for value in values {
             match InstalledExtension::from_json(value) {
-                Ok(entry)
-                    if entries
-                        .iter()
-                        .any(|other| other.id == entry.id || other.uuid == entry.uuid) =>
-                {
+                Ok(entry) if entries.iter().any(|other| other.id == entry.id) => {
+                    // NB: Only the entry is dropped. A package with another name that it named stays where it is.
                     warnings.push(format!(
-                        "Skipped the installed extension {}, which is listed twice",
+                        "Dropped an entry of the installed extension {}, which is listed twice. Its package {} is \
+                         left in place",
+                        entry.id,
+                        entry.package_file_name()
+                    ));
+                }
+                Ok(entry) if entries.iter().any(|other| other.uuid == entry.uuid) => {
+                    warnings.push(format!(
+                        "Skipped the installed extension {}, whose UUID is that of another installed extension",
                         entry.id
                     ));
                     skipped.push(value.clone());
@@ -505,10 +513,20 @@ impl InstalledExtensions {
                         update_time: now,
                         removed: false,
                         first_load_pending: true,
+                        previous_version: None,
                     });
                     entries.last_mut().expect("an entry was just added")
                 }
             };
+            if entry.removed {
+                // NB: The user removed the extension, so installing it again is a new install, as the prompt said,
+                //     even if a removal that is not done yet leaves it its data.
+                entry.first_load_pending = true;
+                entry.previous_version = None;
+            } else if !entry.first_load_pending && entry.previous_version.is_none() {
+                // NB: An update that has not loaded yet is still an update of the version that ran before it.
+                entry.previous_version = Some(entry.version.clone());
+            }
             entry.name = prompt.name.clone();
             entry.version = prompt.version.clone();
             entry.update_time = now;
@@ -559,11 +577,12 @@ impl InstalledExtensions {
         })
     }
 
-    /// Notes that the installed extension loaded for the first time since it was installed.
+    /// Notes that the installed extension was told that it was installed or updated.
     pub fn did_first_load(&mut self, id: &str) -> Result<(), String> {
         self.update(|entries| {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
                 entry.first_load_pending = false;
+                entry.previous_version = None;
             }
             Ok(())
         })
@@ -619,6 +638,7 @@ impl InstalledExtensions {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::permission_text::covers_all_websites;
     use super::super::resource_path::tests::TemporaryDirectory;
     use super::*;
 
@@ -638,31 +658,42 @@ pub(crate) mod tests {
             id: id.to_owned(),
             name: "Name".to_owned(),
             version: version.to_owned(),
-            api_permissions: Vec::new(),
-            hosts: Vec::new(),
+            groups: Vec::new(),
+            kept_groups: Vec::new(),
             all_websites: false,
             installed_version: None,
+            replaces_folder_copy: false,
         }
     }
 
+    fn lines_of(groups: &[PermissionGroup]) -> Vec<&str> {
+        groups
+            .iter()
+            .flat_map(|group| group.lines.iter().map(String::as_str))
+            .collect()
+    }
+
     #[test]
-    fn the_prompt_names_the_permissions_and_says_all_websites_plainly() {
+    fn the_prompt_tells_what_the_extension_may_do_and_what_an_update_adds() {
         let manifest = manifest_of(
             r#"{ "manifest_version": 2, "name": "T", "version": "1.2",
                  "permissions": ["storage", "tabs", "storage", "https://a.example/*", "*://*/*"],
                  "content_scripts": [{ "matches": ["https://b.example/*", "https://a.example/*"], "js": ["a.js"] }] }"#,
         );
-        let prompt = install_prompt("t@example.com", "T", &manifest, None).unwrap();
+        let prompt = install_prompt("t@example.com", "T", &manifest, None, None).unwrap();
         assert_eq!(prompt.version, "1.2");
-        assert_eq!(prompt.api_permissions, ["storage", "tabs"]);
-        assert_eq!(prompt.hosts, ["*://*/*", "https://a.example/*", "https://b.example/*"]);
+        assert_eq!(
+            lines_of(&prompt.groups),
+            [
+                "Read and change every website you visit, including what you type",
+                "See your open tabs",
+                "Save its own data"
+            ]
+        );
+        assert!(prompt.kept_groups.is_empty());
         assert!(prompt.all_websites);
         assert_eq!(prompt.installed_version, None);
 
-        let manifest = manifest_of(
-            r#"{ "manifest_version": 3, "name": "T", "version": "2",
-                 "host_permissions": ["https://c.example/*"] }"#,
-        );
         let installed = InstalledExtension {
             id: "t@example.com".to_owned(),
             name: "T".to_owned(),
@@ -673,18 +704,39 @@ pub(crate) mod tests {
             update_time: 1,
             removed: false,
             first_load_pending: false,
+            previous_version: None,
         };
-        let prompt = install_prompt("t@example.com", "T", &manifest, Some(&installed)).unwrap();
-        assert_eq!(prompt.hosts, ["https://c.example/*"]);
+        let installed_grants = Grants::of_manifest(&manifest_of(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "permissions": ["storage"] }"#,
+        ));
+        let manifest = manifest_of(
+            r#"{ "manifest_version": 3, "name": "T", "version": "2", "permissions": ["storage"],
+                 "host_permissions": ["*://c.example/*"] }"#,
+        );
+        let prompt = install_prompt(
+            "t@example.com",
+            "T",
+            &manifest,
+            Some(&installed),
+            Some(&installed_grants),
+        )
+        .unwrap();
+        assert_eq!(lines_of(&prompt.groups), ["Read and change c.example"]);
+        assert_eq!(lines_of(&prompt.kept_groups), ["Save its own data"]);
         assert!(!prompt.all_websites);
         assert_eq!(prompt.installed_version.as_deref(), Some("1"));
+
+        // An update whose installed version is not known is told in full.
+        let prompt = install_prompt("t@example.com", "T", &manifest, Some(&installed), None).unwrap();
+        assert_eq!(lines_of(&prompt.groups).len(), 2);
+        assert!(prompt.kept_groups.is_empty());
     }
 
     #[test]
     fn all_websites_is_any_pattern_for_every_host() {
         for pattern in ["<all_urls>", "*://*/*", "*://*:*/*", "https://*/*", "http://*/*"] {
-            assert!(covers_all_websites(pattern, PatternUse::HostPermission), "{pattern}");
-            assert!(covers_all_websites(pattern, PatternUse::ContentScript), "{pattern}");
+            assert!(covers_all_websites(pattern, true), "{pattern}");
+            assert!(covers_all_websites(pattern, false), "{pattern}");
         }
         for pattern in [
             "https://*.example/*",
@@ -693,24 +745,27 @@ pub(crate) mod tests {
             "https://*:8080/*",
             "*",
         ] {
-            assert!(!covers_all_websites(pattern, PatternUse::HostPermission), "{pattern}");
-            assert!(!covers_all_websites(pattern, PatternUse::ContentScript), "{pattern}");
+            assert!(!covers_all_websites(pattern, true), "{pattern}");
+            assert!(!covers_all_websites(pattern, false), "{pattern}");
         }
         // NB: A host permission grants every page of a host, so only a content script is limited by the path.
-        assert!(covers_all_websites("https://*/docs/*", PatternUse::HostPermission));
-        assert!(!covers_all_websites("https://*/docs/*", PatternUse::ContentScript));
+        assert!(covers_all_websites("https://*/docs/*", true));
+        assert!(!covers_all_websites("https://*/docs/*", false));
 
         let manifest = manifest_of(
             r#"{ "manifest_version": 3, "name": "T", "version": "1",
                  "content_scripts": [{ "matches": ["https://*/docs/*"], "js": ["a.js"] }] }"#,
         );
-        let prompt = install_prompt("t@example.com", "T", &manifest, None).unwrap();
+        let prompt = install_prompt("t@example.com", "T", &manifest, None, None).unwrap();
         assert!(!prompt.all_websites);
-        assert_eq!(prompt.hosts, ["https://*/docs/*"]);
+        assert_eq!(
+            lines_of(&prompt.groups),
+            ["Read and change some pages on every website"]
+        );
     }
 
     #[test]
-    fn the_prompt_tells_apart_what_differs_only_where_it_would_be_cut_short() {
+    fn the_prompt_tells_a_site_once_whatever_the_paths_of_its_patterns() {
         let long_path = "a".repeat(1100);
         let first = format!("https://example.com/{long_path}1");
         let second = format!("https://example.com/{long_path}2");
@@ -720,12 +775,10 @@ pub(crate) mod tests {
                  "host_permissions": ["{first}", "{second}", "{first}"] }}"#,
             serde_json::to_string(&permissions).unwrap()
         ));
-        let prompt = install_prompt("t@example.com", "T", &manifest, None).unwrap();
-        assert_eq!(prompt.hosts, [first, second]);
-        assert_eq!(
-            prompt.api_permissions.len(),
-            manifest.permissions.api.iter().collect::<HashSet<_>>().len()
-        );
+        let prompt = install_prompt("t@example.com", "T", &manifest, None, None).unwrap();
+        let lines = lines_of(&prompt.groups);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "Read and change example.com");
     }
 
     #[test]
@@ -735,11 +788,13 @@ pub(crate) mod tests {
                 r#"{{ "manifest_version": 3, "name": "T", "version": "1", "permissions": {} }}"#,
                 serde_json::to_string(&permissions).unwrap()
             ));
-            install_prompt("t@example.com", "T", &manifest, None)
+            install_prompt("t@example.com", "T", &manifest, None, None)
         };
         let many = |count: usize| (0..count).map(|index| format!("permission{index}")).collect();
         assert!(prompt_of(many(MAX_PROMPT_ENTRIES)).is_ok());
         assert!(prompt_of(many(MAX_PROMPT_ENTRIES + 1)).is_err());
+        // NB: So many permissions are refused at once, not after work that grows with the square of their number.
+        assert!(prompt_of(many(200_000)).is_err());
 
         // Escapes make the text longer than the manifest has it.
         let invisible = "\u{200B}".repeat(MAX_PROMPT_TEXT_LENGTH / 8);
@@ -748,31 +803,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_prompt_lists_every_host_the_broadest_first() {
+    fn the_prompt_lists_every_site_the_broadest_first() {
         let mut hosts: Vec<String> = (0..20)
             .map(|index| format!("https://site{index:02}.example/*"))
             .collect();
         hosts.push("https://*.bank.example.com/*".to_owned());
         hosts.push("ws://*/*".to_owned());
-        hosts.push("https://*.example/*".to_owned());
-        hosts.push("*://*/*".to_owned());
-        hosts.push("<all_urls>".to_owned());
+        hosts.push("*://*.example/*".to_owned());
         let manifest = manifest_of(&format!(
             r#"{{ "manifest_version": 3, "name": "T", "version": "1", "host_permissions": {} }}"#,
             serde_json::to_string(&hosts).unwrap()
         ));
-        let prompt = install_prompt("t@example.com", "T", &manifest, None).unwrap();
-        assert!(prompt.all_websites);
-        assert_eq!(prompt.hosts.len(), hosts.len());
+        let prompt = install_prompt("t@example.com", "T", &manifest, None, None).unwrap();
+        assert!(!prompt.all_websites);
+        let lines = lines_of(&prompt.groups);
+        assert_eq!(lines.len(), hosts.len());
         assert_eq!(
-            prompt.hosts[..6],
+            lines[..4],
             [
-                "<all_urls>",
-                "*://*/*",
-                "ws://*/*",
-                "https://*.example/*",
-                "https://*.bank.example.com/*",
-                "https://site00.example/*"
+                "Read and change some pages on every website",
+                "Read and change all example sites",
+                "Read and change all bank.example.com sites",
+                "Read and change site00.example",
             ]
         );
     }
@@ -1019,25 +1071,36 @@ pub(crate) mod tests {
             r#"{{ "id": "string@example.com", "uuid": "{}", "enabled": "false", "unknown": [1] }}"#,
             generate_uuid()
         );
+        let good_uuid = generate_uuid();
+        let same_uuid = format!(r#"{{ "id": "other@example.com", "uuid": "{good_uuid}" }}"#);
         profile.write(
             LIST_FILE_NAME,
             &format!(
-                r#"{{ "extensions": [ {skipped}, {{ "id": "good@example.com", "uuid": "{}" }} ] }}"#,
+                r#"{{ "extensions": [ {skipped}, {{ "id": "good@example.com", "uuid": "{good_uuid}" }},
+                    {{ "id": "good@example.com", "uuid": "{}" }}, {same_uuid} ] }}"#,
                 generate_uuid()
             ),
         );
         let (mut installed, warnings) = InstalledExtensions::open(Some(&profile.path));
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings.len(), 3);
         installed.set_enabled("good@example.com", false).unwrap();
 
         let (reopened, warnings) = InstalledExtensions::open(Some(&profile.path));
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings.len(), 2);
         assert_eq!(reopened.entries().len(), 1);
         assert!(!reopened.entries()[0].enabled);
         let list: Value =
             serde_json::from_str(&std::fs::read_to_string(profile.path.join(LIST_FILE_NAME)).unwrap()).unwrap();
-        let skipped: Value = serde_json::from_str(&skipped).unwrap();
-        assert!(list["extensions"].as_array().unwrap().contains(&skipped));
+        let extensions = list["extensions"].as_array().unwrap();
+        assert!(extensions.contains(&serde_json::from_str(&skipped).unwrap()));
+        // An entry with the UUID of another is damaged, so it is kept as it is too.
+        assert!(extensions.contains(&serde_json::from_str(&same_uuid).unwrap()));
+
+        // An entry for an extension that is listed twice is dropped, so none takes the place of one that is removed.
+        assert_eq!(extensions.len(), 3);
+        installed.remove("good@example.com", None, || Ok(())).unwrap();
+        let (reopened, _) = InstalledExtensions::open(Some(&profile.path));
+        assert!(reopened.find("good@example.com").is_none());
     }
 
     #[test]

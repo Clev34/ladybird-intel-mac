@@ -11,9 +11,12 @@
     "permissions": [
         "alarms",
         "contextMenus",
+        "declarativeNetRequest",
+        "dns",
         "idle",
         "notifications",
         "privacy",
+        "publicSuffix",
         "storage",
         "webNavigation",
         "webRequest",
@@ -59,6 +62,26 @@
             "matches": ["*://*.contentscript.localhost/*history-check*"],
             "js": ["content/history.js"],
             "run_at": "document_start"
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
+            "js": ["content/stop.js", "content/after-stop.js"],
+            "run_at": "document_start"
+        },
+        {
+            "matches": ["*://*.contentscript.localhost/*stops-at-start*"],
+            "js": ["content/stopped-end.js"],
+            "run_at": "document_end"
+        },
+        {
+            "matches": ["*://*.executescript.localhost/*after-injection*"],
+            "js": ["content/after-injection-end.js"],
+            "run_at": "document_end"
+        },
+        {
+            "matches": ["*://*.executescript.localhost/*after-injection*"],
+            "js": ["content/after-injection-idle.js"],
+            "run_at": "document_idle"
         },
         {
             "matches": ["*://*.contentscript.localhost/*imports*"],

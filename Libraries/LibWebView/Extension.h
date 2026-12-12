@@ -92,6 +92,9 @@ struct ExtensionNavigation {
     bool is_forward_back { false };
     // Why the navigation failed, for onErrorOccurred.
     StringView error;
+    // The tab and the frame that opened the tab, for onCreatedNavigationTarget.
+    Optional<u64> source_tab_id;
+    u64 source_frame_id { 0 };
 };
 
 // A frame of a tab, as webNavigation describes it.
@@ -100,6 +103,7 @@ struct ExtensionFrame {
     u64 frame_id { 0 };
     Optional<u64> parent_frame_id;
     ByteString url;
+    bool error_occurred { false };
 };
 
 // A request that the webRequest listeners of extensions may see.
@@ -112,11 +116,15 @@ struct ExtensionWebRequest {
     Optional<URL::URL> document_url;
     // The headers of the request, for onBeforeSendHeaders.
     Vector<HTTP::Header> request_headers;
-    // The status code and the headers of the response, for onHeadersReceived.
+    // The status code and the headers of the response, for onHeadersReceived and the events after it.
     Optional<u32> status_code;
     Vector<HTTP::Header> response_headers;
     // The tab that the request is for, if any.
     Optional<u64> tab_id;
+    // The URL that the response redirects to, for onBeforeRedirect.
+    Optional<URL::URL> redirect_url;
+    // The error that the request failed with, for onErrorOccurred.
+    StringView error;
 };
 
 // What a blocking webRequest listener asked for.
@@ -153,8 +161,10 @@ struct ExtensionTabChanges {
     bool url { false };
     bool title { false };
     bool favicon_url { false };
+    bool pinned { false };
+    bool audible { false };
 
-    bool is_empty() const { return !status && !url && !title && !favicon_url; }
+    bool is_empty() const { return !status && !url && !title && !favicon_url && !pinned && !audible; }
 };
 
 // What the Hub does for a request of the tabs API.
@@ -233,6 +243,10 @@ public:
 
     // Whether the extension has a button in the toolbar, as browser_action in its manifest asks for.
     bool has_browser_action() const { return m_has_browser_action; }
+    // The tooltip of the extension's toolbar button.
+    String const& action_title() const { return m_action_title; }
+    // The path of the extension URL of the icon of the extension's toolbar button, if it has one.
+    Optional<String> const& action_icon_url_path() const { return m_action_icon_url_path; }
     // The URL of the page that the extension's toolbar button opens in a popup, if the manifest names a file of the
     // extension for it, or why it has none.
     ErrorOr<URL::URL, String> popup_url() const;
@@ -244,13 +258,26 @@ public:
     // thread, and calls back on this thread later. A file that the access does not allow is missing, as one that does
     // not exist is.
     void read_resource_in_background(StringView url_path, ExtensionResourceAccess, ExtensionResourceRequester const&, Function<void(Optional<ExtensionResource>)> on_complete) const;
+    // Whether the access lets the requester load the file that the path of an extension URL names.
+    bool may_load_resource(StringView url_path, ExtensionResourceAccess, ExtensionResourceRequester const&) const;
+    // Narrows the access and the requester of a load that a redirect led to the file that the path names. Returns
+    // whether the load may get the file at all.
+    bool narrow_access_after_redirect(StringView url_path, URL::URL const& url_that_redirected, ExtensionResourceAccess&, ExtensionResourceRequester&) const;
 
     // What the pages of the extension need from their start, as JSON, from which their renderer builds their API.
     String const& api_bootstrap_json() const { return m_api_bootstrap_json; }
     // The error of a request that the Hub refuses before it reads its arguments, if it does.
     static Optional<String> check_api_request(StringView namespace_name, StringView function_name, size_t arguments_length);
+    // Who sent a request, which the Hub knows from the process that it came from.
+    enum class APIRequester : u8 {
+        ExtensionPage,
+        // A content script, which runs in the process of a web page.
+        ContentScript,
+    };
     // Runs the function of the namespace that a document of the extension called, with its arguments as a JSON array.
-    ExtensionAPIAnswer handle_api_request(Web::HTML::CrossProcessId document_id, StringView namespace_name, StringView function_name, StringView arguments_json) const;
+    ExtensionAPIAnswer handle_api_request(Web::HTML::CrossProcessId document_id, APIRequester, StringView namespace_name, StringView function_name, StringView arguments_json) const;
+    // Whether the content scripts of the extension may use the storage area, such as "local", and hear of its changes.
+    bool storage_area_is_open_to_content_scripts(StringView area_name) const;
 
     // Arms the timer for the next alarm of the extension, if it has one. When alarms are due, alarms.onAlarm fires in
     // the documents of the extension.
@@ -260,6 +287,11 @@ public:
     bool uses_web_requests() const { return m_uses_web_requests; }
     // Whether a page of the extension has a listener of the webRequest event.
     bool has_web_request_listeners(StringView event_name) const;
+    // The match patterns of the URLs whose requests a webRequest listener of a page of the extension may see, or of
+    // more URLs.
+    Vector<String> web_request_url_patterns() const;
+    // Forgets the webRequest listeners of the documents of the extension that are not among the documents.
+    void retain_web_request_documents(ReadonlySpan<Web::HTML::CrossProcessId> documents);
     // Calls the callback for each of the documents whose webRequest listeners the event of the request goes to, with
     // whether they block the request and the JSON of the event's arguments. The documents are those of the extension
     // that are active, and it forgets the listeners of any other.
@@ -271,6 +303,8 @@ public:
     bool uses_web_navigation() const { return m_uses_web_navigation; }
     // Whether the profile had no UUID for the extension before it loaded, so that runtime.onInstalled fires.
     bool is_new_to_profile() const { return m_is_new_to_profile; }
+    // The version that ran before, if the extension was updated since, so that runtime.onInstalled fires.
+    Optional<String> const& previous_version() const { return m_previous_version; }
     // Calls the callback for each of the documents whose webNavigation listeners see the event of the navigation, with
     // the JSON of the event's arguments. The documents are those of the extension that are active, and it forgets the
     // listeners of any other.
@@ -289,6 +323,11 @@ public:
     // is the URL of the document that an about:blank or about:srcdoc document inherits its origin from, if that origin
     // is not opaque.
     Optional<Web::WebExtensions::ContentScriptsOfExtension> content_scripts_of_document(URL::URL const&, Optional<URL::URL> const& principal_url, bool is_top_level) const;
+    // Tells this load of the extension apart from its other loads, as each load has a greater serial than those before.
+    // An extension that loads again keeps its UUID, but not what was given to it before.
+    u64 load_serial() const { return m_load_serial; }
+    // The serial of the last extension that loaded.
+    static u64 last_load_serial();
     // Whether any content script of the extension goes into the document with the URL.
     bool content_scripts_run_in_document(URL::URL const&, Optional<URL::URL> const& principal_url, bool is_top_level) const;
     // Whether the extension may put scripts and style sheets into the document with the URL, with the principal URL as
@@ -323,8 +362,12 @@ private:
     bool m_uses_web_requests { false };
     bool m_uses_web_navigation { false };
     bool m_is_new_to_profile { false };
+    Optional<String> m_previous_version;
+    u64 m_load_serial { 0 };
     Optional<URL::URL> m_background_page_url;
     bool m_has_browser_action { false };
+    String m_action_title;
+    Optional<String> m_action_icon_url_path;
     OwnPtr<ExtensionBackgroundPage> m_background_page;
     String m_api_bootstrap_json;
     RefPtr<Core::Timer> m_alarm_timer;

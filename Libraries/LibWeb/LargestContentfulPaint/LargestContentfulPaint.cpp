@@ -206,48 +206,19 @@ static Optional<PaintTiming::LargestContentfulPaintCandidate> compute_a_new_larg
     }
 
     // 5. For each textNode of paintedTextNodes,
-    Layout::ForcedReadScope read { document };
-    auto* host = document.layout_node_arena().host();
-    Layout::BegunRead const& begun_read = read;
-    auto viewport_mapping = Painting::viewport_mapping(document);
-    // NB: The rows are read without going through a layout node, which would check this.
-    VERIFY(!document.layout_is_known_stale());
-    for (auto const& [text_node, owned_text_nodes] : painted_text_nodes) {
+    for (auto const& [text_node, text_rect] : painted_text_nodes) {
         // 1. If textNode is not exposed for paint timing, given document, continue.
         if (!PaintTiming::is_exposed_for_paint_timing(*text_node, document))
             continue;
 
         // 2. If textNode has alpha channel value <=0 or opacity value <=0:
-        // OPTIMIZATION: Every element with text and every text node of a document comes through here once, so their
-        //               rows are read, and no layout node is made for them.
-        auto row = Layout::RustFFI::layout_row_bound_to_style_node(host, &begun_read, text_node->style_node_id().value());
-        if (row.index == Compositing::RustFFI::NodeSlotId_INVALID.index)
-            continue;
-        auto const* style = Layout::RustFFI::layout_row_style(host, row);
-        if (!style)
-            continue;
-        auto const& text_values = CSS::style_record_group<CSS::ComputedValues::InheritedTextValues>(style);
-        if (text_values.color_value().alpha() == 0 || CSS::style_record_group<CSS::ComputedValues::EffectsValues>(style).opacity <= 0) {
-            // 1. If textNode's text-shadow value is none, textNode's stroke-color value is transparent and textNode's
-            //    stroke-image value is none, continue.
-            // NB: The stroke of text is -webkit-text-stroke, which has no image, and paints nothing without a width.
-            auto stroke_color = CSS::resolve_style_color(text_values.webkit_text_stroke_color, text_values.color_value());
-            auto stroke_is_transparent = text_values.webkit_text_stroke_width <= 0 || stroke_color.alpha() == 0;
-            if (text_values.text_shadow_span().is_empty() && stroke_is_transparent)
-                continue;
-        }
+        //    1. If textNode's text-shadow value is none, textNode's stroke-color value is transparent and textNode's
+        //       stroke-image value is none, continue.
+        // NB: Paint timing leaves the rect of such text empty, which no candidate comes from.
 
         // 3. Let intersectionRect be the union of the border boxes of all Text nodes in textNode's set of owned text
         //    nodes, intersected with the visual viewport.
-        CSSPixelRect text_rect;
-        for (auto text_row : owned_text_nodes) {
-            if (!Layout::RustFFI::render_state_node_is_live(host, &begun_read, text_row))
-                continue;
-            auto rect = PaintTiming::client_rect_of_text_row(host, text_row, viewport_mapping);
-            if (rect.is_empty())
-                continue;
-            text_rect = text_rect.is_empty() ? rect : text_rect.united(rect);
-        }
+        // NB: Paint timing found the union of their client rects as it found them paintable.
         auto intersection_rect = text_rect.intersected(viewport_rect);
 
         // 4. Let result be the effective visual size of textNode given intersectionRect and null.
