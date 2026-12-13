@@ -55,8 +55,6 @@ jobs:
               git merge --abort
               exit 1
             }
-          # Each 'run:' is a fresh shell, so export for the PR step
-          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" >> "$GITHUB_ENV"
 
       - name: Verify Intel-Mac customizations survive
         run: |
