@@ -1,0 +1,104 @@
+name: Sync upstream
+
+# Fork-owned maintenance workflow (not upstreamed; macos-intel.yml is the model
+# for a fork-only file). It merges LadybirdBrowser/ladybird master into the
+# Intel-Mac fork with --no-ff, so the Intel x86_64 build, the ccache guards and
+# the ad-hoc signing recipe are preserved on top of the latest upstream.
+#
+# Off by default: it runs on a manual workflow_dispatch (and an optional daily
+# schedule, which a fork only honors once the owner enables scheduled workflows).
+# It never publishes a release and never touches macos-intel.yml. By default it
+# opens a pull request so the result can be reviewed; set 'push' to push the
+# sync commit straight to master.
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the sync commit directly to master instead of opening a PR"
+        type: boolean
+        default: false
+      base:
+        description: "Fork branch to sync into"
+        type: string
+        default: "master"
+  schedule:
+    - cron: "0 0 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/LadybirdBrowser/ladybird.git
+          git fetch --tags upstream
+
+      - name: Merge upstream/master
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA="$(git rev-parse --short upstream/master)"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff upstream/master \
+            -m "Sync upstream/ladybird master (${UPSTREAM_SHA}) into Intel-Mac fork" \
+            || {
+              echo "::error::Merge conflicted; resolve manually and re-run."
+              git merge --abort
+              exit 1
+            }
+          # Each 'run:' is a fresh shell, so export for the PR step
+          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" >> "$GITHUB_ENV"
+
+      - name: Verify Intel-Mac customizations survive
+        run: |
+          set -euo pipefail
+          # ccache guard in cache-restore
+          grep -Fq "command -v ccache" .github/actions/cache-restore/action.yml \
+            || { echo "::error::cache-restore ccache guard missing"; exit 1; }
+          # ccache guard in cache-save
+          grep -Fq "command -v ccache" .github/actions/cache-save/action.yml \
+            || { echo "::error::cache-save ccache guard missing"; exit 1; }
+          # use_caches input in setup
+          grep -Fq "use_caches" .github/actions/setup/action.yml \
+            || { echo "::error::setup use_caches input missing"; exit 1; }
+          # Intel workflow + ad-hoc signing recipe
+          grep -Fq 'use_caches: "true"' .github/workflows/macos-intel.yml \
+            || { echo "::error::macos-intel use_caches wiring missing"; exit 1; }
+          grep -Fq "codesign --force --timestamp=none --sign -" .github/workflows/macos-intel.yml \
+            || { echo "::error::macos-intel ad-hoc sign step missing"; exit 1; }
+          grep -Fq "codesign --verify --deep --strict" .github/workflows/macos-intel.yml \
+            || { echo "::error::macos-intel verify gate missing"; exit 1; }
+
+      - name: Open pull request
+        if: ${{ !inputs.push }}
+        run: |
+          set -euo pipefail
+          BRANCH="sync/upstream-$(git rev-parse --short upstream/master)-$(date +%Y%m%d%H%M%S)"
+          git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:refs/heads/${BRANCH}
+          gh pr create \
+            --base "${{ inputs.base }}" \
+            --head "${BRANCH}" \
+            --title "Sync upstream/ladybird master into Intel-Mac fork" \
+            --body "Automated merge of \`upstream/master\` (${UPSTREAM_SHA}) with --no-ff. Preserves the Intel x86_64 build, ccache guards and ad-hoc signing. No release is published by this workflow."
+
+      - name: Push to master
+        if: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:refs/heads/${{ inputs.base }}
