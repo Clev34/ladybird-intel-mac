@@ -7,18 +7,14 @@ name: Sync upstream
 #
 # Off by default: it runs on a manual workflow_dispatch (and an optional daily
 # schedule, which a fork only honors once the owner enables scheduled workflows).
-# It never publishes a release and never touches macos-intel.yml. By default it
-# opens a pull request so the result can be reviewed; set 'push' to push the
-# sync commit straight to master.
+# It never publishes a release and never touches macos-intel.yml. On success it
+# pushes the --no-ff merge commit straight to master (the 'base' input), keeping
+# the fork in sync without a pull-request review step.
 on:
   workflow_dispatch:
     inputs:
-      push:
-        description: "Push the sync commit directly to master instead of opening a PR"
-        type: boolean
-        default: false
       base:
-        description: "Fork branch to sync into"
+        description: "Fork branch to sync into and push to"
         type: string
         default: "master"
   schedule:
@@ -26,7 +22,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -83,21 +78,7 @@ jobs:
           grep -Fq "codesign --verify --deep --strict" .github/workflows/macos-intel.yml \
             || { echo "::error::macos-intel verify gate missing"; exit 1; }
 
-      - name: Open pull request
-        if: ${{ !inputs.push }}
-        run: |
-          set -euo pipefail
-          BRANCH="sync/upstream-$(git rev-parse --short upstream/master)-$(date +%Y%m%d%H%M%S)"
-          git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            HEAD:refs/heads/${BRANCH}
-          gh pr create \
-            --base "${{ inputs.base }}" \
-            --head "${BRANCH}" \
-            --title "Sync upstream/ladybird master into Intel-Mac fork" \
-            --body "Automated merge of \`upstream/master\` (${UPSTREAM_SHA}) with --no-ff. Preserves the Intel x86_64 build, ccache guards and ad-hoc signing. No release is published by this workflow."
-
-      - name: Push to master
-        if: ${{ inputs.push }}
+      - name: Push sync commit to master
         run: |
           set -euo pipefail
           git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
