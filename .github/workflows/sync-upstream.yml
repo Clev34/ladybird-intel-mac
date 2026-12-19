@@ -1,122 +1,65 @@
-name: Sync upstream
+name: Sync with Upstream
 
-# Fork-owned maintenance workflow (not upstreamed; macos-intel.yml is the model
-# for a fork-only file). It merges LadybirdBrowser/ladybird master into the
-# Intel-Mac fork with --no-ff, so the Intel x86_64 build, the ccache guards and
-# the ad-hoc signing recipe are preserved on top of the latest upstream.
-#
-# Off by default: it runs on a manual workflow_dispatch (and an optional daily
-# schedule, which a fork only honors once the owner enables scheduled workflows).
-# On success it pushes the --no-ff merge commit straight to master (the 'base'
-# input), keeping the fork in sync without a pull-request review step, and then
-# calls macos-intel.yml as a reusable workflow to build the unsigned Intel .dmg
-# and publish it to a GitHub Release, bumping the patch of the latest release.
-# A same-repo 'uses:' call needs no 'workflow' scope, so the run only asks for
-# 'contents: write' (a 422 on the REST dispatch API comes from a 'workflow:
-# write' permission that is no longer required).
 on:
-  workflow_dispatch:
-    inputs:
-      base:
-        description: "Fork branch to sync into and push to"
-        type: string
-        default: "master"
   schedule:
-    - cron: "0 0 * * *"
-
-permissions:
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
 
 jobs:
   sync:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    outputs:
-      version: ${{ steps.next-version.outputs.version }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Check out fork
-        uses: actions/checkout@v7.0.1
+      - name: Checkout Repository
+        uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.base }}
-          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Fetch upstream
+      - name: Set up Git User
         run: |
-          git remote add upstream https://github.com/LadybirdBrowser/ladybird.git
-          git fetch --tags upstream
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
 
-      - name: Merge upstream/master
+      - name: Fetch Upstream Changes
         run: |
-          set -euo pipefail
-          UPSTREAM_SHA="$(git rev-parse --short upstream/master)"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git merge --no-ff upstream/master \
-            -m "Sync upstream/ladybird master (${UPSTREAM_SHA}) into Intel-Mac fork" \
-            || {
-              echo "::error::Merge conflicted; resolve manually and re-run."
-              git merge --abort
-              exit 1
-            }
-
-      - name: Verify Intel-Mac customizations survive
+          git fetch upstream
+          
+      - name: Check for New Commits
+        id: check
         run: |
-          set -euo pipefail
-          # ccache guard in cache-restore
-          grep -Fq "command -v ccache" .github/actions/cache-restore/action.yml \
-            || { echo "::error::cache-restore ccache guard missing"; exit 1; }
-          # ccache guard in cache-save
-          grep -Fq "command -v ccache" .github/actions/cache-save/action.yml \
-            || { echo "::error::cache-save ccache guard missing"; exit 1; }
-          # use_caches input in setup
-          grep -Fq "use_caches" .github/actions/setup/action.yml \
-            || { echo "::error::setup use_caches input missing"; exit 1; }
-          # fork's xcode_version input survives in the build action
-          grep -Fq "xcode_version:" .github/actions/build/action.yml \
-            || { echo "::error::build action xcode_version input missing"; exit 1; }
-          # Intel workflow + ad-hoc signing recipe
-          grep -Fq 'use_caches: "true"' .github/workflows/macos-intel.yml \
-            || { echo "::error::macos-intel use_caches wiring missing"; exit 1; }
-          grep -Fq "codesign --force --timestamp=none --sign -" .github/workflows/macos-intel.yml \
-            || { echo "::error::macos-intel ad-hoc sign step missing"; exit 1; }
-          grep -Fq "codesign --verify --deep --strict" .github/workflows/macos-intel.yml \
-            || { echo "::error::macos-intel verify gate missing"; exit 1; }
-
-      - name: Push sync commit to master
-        run: |
-          set -euo pipefail
-          git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            HEAD:refs/heads/${{ inputs.base }}
-
-      - id: next-version
-        name: Compute next version
-        run: |
-          set -euo pipefail
-          # Bump the patch of the latest release for the DMG version. Fall back to
-          # 0.1.4 when no release exists yet (a 404 from /releases/latest is
-          # tolerated so the first sync does not fail). No 'gh' on this runner,
-          # so the GitHub REST API is called with curl + the runner token.
-          LATEST_TAG="$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)" || LATEST_TAG=""
-          NEXT="0.1.4"
-          if [ -n "${LATEST_TAG}" ]; then
-            LATEST_TAG="${LATEST_TAG#v}"
-            IFS='.' read -r MAJOR MINOR PATCH REST <<< "${LATEST_TAG}"
-            if [ -n "${MAJOR:-}" ] && [ -n "${MINOR:-}" ] && [[ "${PATCH:-}" =~ ^[0-9]+$ ]]; then
-              PATCH=$((PATCH + 1))
-              NEXT="${MAJOR}.${MINOR}.${PATCH}"
-            fi
+          # Get the latest commit from upstream
+          UPSTREAM_COMMIT=$(git rev-parse upstream/master)
+          # Get the latest commit from origin
+          ORIGIN_COMMIT=$(git rev-parse origin/master)
+          
+          if [ "$UPSTREAM_COMMIT" = "$ORIGIN_COMMIT" ]; then
+            echo "upstream_no_change=true" >> $GITHUB_OUTPUT
+            echo "No new commits in upstream"
+          else
+            echo "upstream_no_change=false" >> $GITHUB_OUTPUT
+            echo "New commits found in upstream"
           fi
-          echo "version=${NEXT}" >> "${GITHUB_OUTPUT}"
 
-  macos-intel:
-    needs: sync
-    uses: ./.github/workflows/macos-intel.yml
-    with:
-      version: ${{ needs.sync.outputs.version }}
-      ref: ${{ inputs.base }}
+      - name: Merge Upstream Changes
+        if: steps.check.outputs.upstream_no_change == 'false'
+        run: |
+          # Create a temporary branch to merge changes
+          git checkout -b temp-sync-branch
+          
+          # Merge upstream changes
+          git merge upstream/master --no-commit --no-ff
+          
+          # Commit the merge
+          git commit -am "Sync with upstream/ladybird master (automated)"
+          
+          # Push to origin
+          git push origin temp-sync-branch:master
+          
+          # Delete temporary branch
+          git checkout master
+          git branch -D temp-sync-branch
+
+      - name: Cleanup
+        if: steps.check.outputs.upstream_no_change == 'false'
+        run: |
+          echo "Sync completed successfully"

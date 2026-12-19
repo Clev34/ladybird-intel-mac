@@ -52,7 +52,7 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Build Ladybird
-        uses: $/.github/actions/build
+        uses: ./.github/actions/build
         with:
           os: "macOS"
           arch: "x86_64"

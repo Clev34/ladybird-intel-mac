@@ -1,0 +1,82 @@
+name: Build and Publish Intel Mac Release
+
+on:
+  schedule:
+    # Run daily at 3 AM UTC (1 hour after sync)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+jobs:
+  build-and-publish:
+    runs-on: macos-26-intel
+    permissions:
+      contents: write
+      actions: read
+    
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+        
+      - name: Install Dependencies
+        run: |
+          # Install required build dependencies for macOS
+          brew install cmake ninja qt6 nasm
+          
+      - name: Configure Build
+        run: |
+          mkdir -p Build
+          cd Build
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_PREFIX_PATH=/usr/local/opt/qt6 \
+            -DENABLE_WASM=OFF \
+            ..
+          
+      - name: Build Ladybird
+        run: |
+          cd Build
+          ninja -j$(nproc)
+          
+      - name: Package Release
+        run: |
+          # Create a package for the release
+          mkdir -p ladybird-intel-mac-release
+          cp -r Build/release/UI/Qt/ladybird ladybird-intel-mac-release/
+          tar -czf ladybird-intel-mac-$(date +%Y-%m-%d).tar.gz -C ladybird-intel-mac-release .
+          
+      - name: Create Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.run_number }}
+          release_name: Ladybird Intel Mac Build ${{ github.run_number }}
+          body: |
+            Automated build from Ladybird repository.
+            
+            Built on: ${{ github.run_id }}
+            Timestamp: ${{ github.run_started_at }}
+          draft: false
+          prerelease: false
+          
+      - name: Upload Release Asset
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: ./ladybird-intel-mac-$(date +%Y-%m-%d).tar.gz
+          asset_name: ladybird-intel-mac-${{ github.run_number }}.tar.gz
+          asset_content_type: application/gzip
