@@ -10,10 +10,8 @@
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/TagNames.h>
@@ -49,7 +47,7 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
                 .viewport_inline_size_raw = viewport_rect.width().raw_value(),
                 .viewport_block_size_raw = viewport_rect.height().raw_value(),
                 // NB: The popup of an extension is as big as its content, which its layout measures.
-                .measures_max_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
+                .measures_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
                 .document_style_node = document.style_node_id().value(),
                 .has_stale_list_item_counters = !document.m_list_owners_with_stale_item_counters.is_empty(),
             }; },
@@ -101,12 +99,9 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
             auto& document = *static_cast<Document*>(context);
             auto& layout_node = as<Layout::NodeWithStyle>(*static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot)));
             layout_node.attach_style_resources(CSS::StyleRecordID { images.style_record }, images.holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No); },
-        .image_with_usemap = [](void* context, Layout::BegunRead const*, u32 style_node) -> DOM::Node const* {
+        .attach_style_images = [](void* context, Compositing::RustFFI::NodeSlotId slot, CSS::ComputedValuesFFI::StyleRecordGroups const* style, DOM::Node const* element) {
             auto& document = *static_cast<Document*>(context);
-            auto* image_element = as_if<HTML::HTMLImageElement>(DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { style_node }).resolve(document).ptr());
-            if (!image_element || !image_element->has_attribute(HTML::AttributeNames::usemap))
-                return nullptr;
-            return image_element; },
+            Layout::RustFFI::layout_attach_style_images(document.layout_node_arena().host(), slot, style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel(), element); },
     };
 }
 
@@ -149,7 +144,7 @@ void Document::update_layout(UpdateLayoutReason reason, ThrottledAnimationSampli
     //         engines, take such a container's first snapshot as soon as its layout is known, so that the style it
     //         decides is right before the next rendering update. Later changes of its state wait for that update. A
     //         document no such query asked about has nothing to snapshot, which is known without asking for layout.
-    while (m_scroll_state_query_containers.has_containers() && layout_is_up_to_date() && m_scroll_state_query_containers.snapshot_post_layout_state(read, *this, CSS::ScrollStateQueryContainers::Snapshot::NewContainersOnly))
+    while (has_scroll_state_query_containers() && layout_is_up_to_date() && RustFFI::rust_css_snapshot_post_layout_state(this, read, true))
         update_style_and_layout();
 }
 
@@ -157,7 +152,7 @@ Layout::RustFFI::FfiLayoutUpdateInputs Document::first_layout_round_inputs() con
 {
     return {
         .reason_is_inspect_devtools_layout_data = false,
-        .is_template_contents_document = m_created_for_appropriate_template_contents,
+        .is_template_contents_document = created_for_appropriate_template_contents(),
     };
 }
 
@@ -185,7 +180,6 @@ bool Document::let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker)
         return false;
     Layout::ForcedReadScope read { *this };
     update_highlight_states_if_needed(read);
-    Layout::RustFFI::render_state_relayout_position_options_after_scroll(m_layout_node_arena->host());
     auto inputs = first_layout_round_inputs();
     if (!Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker))
         return false;
@@ -200,11 +194,9 @@ bool Document::take_flown_layout_in()
         return false;
     Layout::ForcedReadScope read { *this };
     auto* host = m_layout_node_arena->host();
-    Layout::RustFFI::document_host_begin_update_layout(host);
     style_computer().begin_style_record_view_epoch();
     bool laid_out = Layout::RustFFI::render_state_take_flown_layout_in(host, read);
     style_computer().end_style_record_view_epoch();
-    Layout::RustFFI::document_host_end_update_layout(host);
     hand_svg_root_natural_size_to_container(read);
     page().client().flush_pending_dom_mutations();
     // As after a layout update's pass, a face the round reached is requested now. A box the round built that was handed
@@ -252,10 +244,7 @@ void Document::update_style_and_layout_once(Layout::BegunRead const& read, Updat
     };
 
     auto& arena = layout_node_arena();
-    Layout::RustFFI::document_host_begin_update_layout(arena.host());
     ScopeGuard guard = [&] {
-        Layout::RustFFI::document_host_end_update_layout(arena.host());
-
         if (m_needs_scroll_container_resnap) {
             if (auto navigable = this->navigable(); navigable && navigable->active_document().ptr() == this)
                 navigable->re_snap_scroll_containers_after_layout_change(read);
@@ -271,18 +260,11 @@ void Document::update_style_and_layout_once(Layout::BegunRead const& read, Updat
         style_computer().end_style_record_view_epoch();
     };
 
-    Layout::RustFFI::render_state_relayout_position_options_after_scroll(arena.host());
     Layout::RustFFI::FfiLayoutUpdateInputs inputs {
         .reason_is_inspect_devtools_layout_data = reason == UpdateLayoutReason::InspectDevToolsLayoutData,
-        .is_template_contents_document = m_created_for_appropriate_template_contents,
+        .is_template_contents_document = created_for_appropriate_template_contents(),
     };
-    Layout::RustFFI::render_state_update_layout(arena.host(), &read, &inputs);
-
-    // A pass that reached a web face still waiting on its load cannot start the fetch itself: the fetch, the
-    // font-display timer and the load-event delayer are all document state. It leaves the face's number behind
-    // instead, and the request happens here, once the pass has ended and in the same rendering update. A face that
-    // resolves as it is requested, as a local() one does, changes the fonts the pass picked.
-    if (Gfx::request_wanted_pending_faces())
+    if (Layout::RustFFI::render_state_update_layout(arena.host(), &read, &inputs))
         m_requested_wanted_font_faces = true;
 
     hand_svg_root_natural_size_to_container(read);

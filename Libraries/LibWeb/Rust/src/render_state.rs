@@ -17,7 +17,7 @@ use crate::layout::ArenaHandle;
 use std::cell::{Cell, RefCell};
 
 mod clock;
-mod devtools;
+pub(crate) mod devtools;
 mod document_host;
 mod owner;
 pub(crate) use owner::{
@@ -27,7 +27,14 @@ mod wait;
 
 pub use clock::hover::FfiHoverPlanInputs;
 pub(crate) use clock::hover::{HoverPlan, StandardCursor, standard_cursor_for_css_cursor};
+pub(crate) use clock::hover::{inject_pointer_left_for_testing, inject_pointer_rest_for_testing};
 pub(crate) use clock::{ClockPlan, CommittedContent, CommittedFrame, LaneDelivery, SampledFrame};
+pub(crate) use clock::{
+    FfiClockLaneState, FfiScrollOffset, clock_lane_is_coming_for_testing, clock_lane_state_for_testing,
+    inject_clock_tick_for_testing, presented_border_box_for_testing, presented_color_for_testing,
+    presented_compositor_animation_properties_for_testing, presented_opacity_for_testing,
+    presented_scroll_offset_for_testing, selection_for_testing,
+};
 pub use document_host::DocumentHost;
 pub(crate) use document_host::OwedWorkPayment;
 #[cfg(test)]
@@ -64,8 +71,7 @@ impl RenderState {
     ) -> Self {
         let owner::StateSeed { shared } = seed;
         let mut arena = Box::new(ArenaHandle::new());
-        let mut engine = Box::new(crate::css::style::StyleEngine::new());
-        engine.share_process_style(std::sync::Arc::clone(process_style));
+        let mut engine = Box::new(crate::css::style::StyleEngine::with_process_style(process_style));
         engine.share_style_layout_pool(style_layout_pool.clone());
         engine.share_element_random_base_values_exist(shared.element_random_base_values_exist);
         engine.share_declaration_block_versions(shared.declaration_block_versions);
@@ -185,6 +191,7 @@ impl RenderState {
                 has_deferred_element_style_inputs: engine.has_deferred_element_style_inputs(),
                 has_size_containers_needing_evaluation_after_layout: engine
                     .has_size_containers_needing_evaluation_after_layout(),
+                may_have_styles_decided_by_size_containers: engine.may_have_styles_decided_by_size_containers(),
             },
             arena: ArenaFacts {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
@@ -352,6 +359,7 @@ pub(crate) struct EngineFacts {
     pub(crate) has_pending_style_update: bool,
     pub(crate) has_deferred_element_style_inputs: bool,
     pub(crate) has_size_containers_needing_evaluation_after_layout: bool,
+    pub(crate) may_have_styles_decided_by_size_containers: bool,
 }
 
 /// What the arena answers of itself as a job or a frame leaves it, which a write to the engine or the arena may move (see
@@ -507,8 +515,9 @@ impl ArenaChange {
             Self::Layout(change) => (false, change.may_move_facts()),
             Self::Style(change) => (change.may_move_facts(), change.may_move_facts()),
             Self::Engine(write) => (write.may_move_facts(), write.may_move_facts()),
-            Self::DetachForRemoval(_)
-            | Self::ReinheritAnonymousDescendants(_)
+            // Detaching boxes may pin or release style records but stages no style input.
+            Self::DetachForRemoval(_) => (false, true),
+            Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
             | Self::RefreshFirstLetterStyles
             | Self::Rule { .. } => (true, true),
@@ -682,6 +691,7 @@ impl ChangeQueue {
 
     fn push(&self, change: ArenaChange, mut follow: impl FnMut(QueuedStyleChange<'_>)) {
         use crate::css::style::boundary::StyleChange;
+        use crate::css::style::engine_calls::EngineWrite;
         use crate::layout::layout_changes::LayoutChange;
         use crate::painting::paint_changes::PaintChange;
         let held = self.holds(&change);
@@ -710,16 +720,31 @@ impl ChangeQueue {
             queued.pop();
             return;
         }
-        // A mark on the box the last write marks folds into it.
-        if let ArenaChange::Layout(LayoutChange::MarkBox { target, marks }) = &change
-            && let Some(ArenaChange::Layout(LayoutChange::MarkBox {
+        // OPTIMIZATION: Merge marks on the same box across a text write. The write neither reads nor changes
+        //               the box, and the marks do not read the characters.
+        if let ArenaChange::Layout(LayoutChange::MarkBox { target, marks }) = &change {
+            let previous = match &mut queued[..] {
+                [.., previous, ArenaChange::Engine(EngineWrite::TextData { .. })] if marks.text_data_changed => {
+                    Some(previous)
+                }
+                changes => changes.last_mut(),
+            };
+            if let Some(ArenaChange::Layout(LayoutChange::MarkBox {
                 target: last_target,
                 marks: last_marks,
-            })) = queued.last_mut()
-            && last_target == target
+            })) = previous
+                && last_target == target
+            {
+                last_marks.merge(*marks);
+                return;
+            }
+        }
+        // Each text write replaces both the characters and the white space facts of the node.
+        if let ArenaChange::Engine(EngineWrite::TextData { node, .. }) = &change
+            && let Some(ArenaChange::Engine(EngineWrite::TextData { node: previous, .. })) = queued.last()
+            && node == previous
         {
-            last_marks.merge(*marks);
-            return;
+            queued.pop();
         }
         // Replaced content facts replace those of the same kind queued for the same box since the last write that may
         // rebind it. The earlier entry becomes a no-op rather than taking the new facts, as facts queued between them
@@ -1146,6 +1171,52 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_text_edits_keep_one_layout_mark_and_the_last_text() {
+        use crate::css::style::engine_calls::EngineWrite;
+        use crate::css::style::tree::StyleNodeID;
+        use crate::layout::layout_changes::LayoutChange;
+        use crate::layout::tree_update_marks::{FfiBoxMarks, MarkedBox};
+
+        let queue = ChangeQueue::default();
+        let text = StyleNodeID::text(1);
+        let mark = |node, repaint| {
+            ArenaChange::Layout(LayoutChange::MarkBox {
+                target: MarkedBox::Node(Some(node)),
+                marks: FfiBoxMarks {
+                    text_data_changed: true,
+                    repaint,
+                    ..Default::default()
+                },
+            })
+        };
+        let write = |node: StyleNodeID, data: &str| {
+            ArenaChange::Engine(EngineWrite::TextData {
+                node: node.raw(),
+                data: ak::Utf16String::from_ascii(data.as_bytes()),
+            })
+        };
+        for data in ["first", "second", " "] {
+            queue.push(mark(text, false), |_| {});
+            queue.push(write(text, data), |_| {});
+        }
+        queue.push(mark(text, true), |_| {});
+        queue.push(write(text, "third"), |_| {});
+        let other = StyleNodeID::text(2);
+        queue.push(write(other, "x"), |_| {});
+        queue.push(mark(other, false), |_| {});
+        let queued = queue.queued.borrow();
+        assert_eq!(queued.len(), 4);
+        assert!(
+            matches!(&queued[0], ArenaChange::Layout(LayoutChange::MarkBox { marks, .. }) if marks.text_data_changed && marks.repaint)
+        );
+        assert!(matches!(&queued[1], ArenaChange::Engine(EngineWrite::TextData { data, .. }) if *data == "third"));
+        assert!(matches!(&queued[2], ArenaChange::Engine(EngineWrite::TextData { node, .. }) if *node == other.raw()));
+        assert!(
+            matches!(&queued[3], ArenaChange::Layout(LayoutChange::MarkBox { marks, .. }) if marks.text_data_changed)
+        );
+    }
+
+    #[test]
     fn replaced_paint_facts_replace_the_facts_queued_for_their_box() {
         use crate::css::style::tree::StyleNodeID;
         use crate::layout::node_data::NodeSlotId;
@@ -1370,6 +1441,7 @@ mod tests {
     #[test]
     fn a_style_write_leaves_what_the_rows_are_to_read_from_the_rows_the_host_has() {
         use crate::layout::node_data::{LayoutStyleRef, NodeFlag, NodeKind};
+        let defaults = crate::css::computed_values::DefaultGroups::default();
         let test_host = TestHost::new();
         let host = test_host.host();
         let row = host.with_arena_for_test(|arena| {
@@ -1381,7 +1453,7 @@ mod tests {
 
         host.with_arena_untold_for_test(|arena| {
             let mut shape = arena.write_shape(row);
-            shape.set_style(Some(LayoutStyleRef::dangling()));
+            shape.set_style(Some(LayoutStyleRef::of_groups(defaults.groups())));
             shape.mark();
         });
         assert!(host.rows().is_none(), "a style write leaves the rows stale");

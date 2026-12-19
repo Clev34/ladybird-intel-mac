@@ -18,8 +18,6 @@
 //! list that C++ roots, see rooted_nodes.rs, and runs step 6 for a node once it has cloned all of its children, as the
 //! recursion does when the call for it returns.
 
-use core::ptr::NonNull;
-
 use super::attributes::copy_attributes;
 use super::element_factory::ElementRegistry;
 use super::element_factory::create_an_element;
@@ -37,6 +35,7 @@ use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::custom_element_registry::RawCustomElementRegistry;
 use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::is_value;
@@ -47,21 +46,16 @@ use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-unsafe extern "C" {
-    /// Whether the element `element` has a null custom element registry, and its keep custom element registry null is
-    /// true.
-    fn web_element_keeps_custom_element_registry_null(element: NonNull<NodeCell>) -> bool;
-}
-
 /// Whether the children of `node`, which is cloned with the fallback registry of the scope where
 /// `uses_fallback_registry` says so, are cloned with it too, as childFallbackRegistry of step 5 says.
 fn children_use_fallback_registry(node: NodeRef, uses_fallback_registry: bool) -> bool {
     // 1. Let childFallbackRegistry be fallbackRegistry.
     // 2. If node is an element, its custom element registry is null, and its keep custom element registry null is
     //    true, then set childFallbackRegistry to null.
-    // SAFETY: The node is a live element.
     uses_fallback_registry
-        && !(node.is_element() && unsafe { web_element_keeps_custom_element_registry_null(NonNull::from(node.cell())) })
+        && !(node.is_element()
+            && keep_custom_element_registry_null(node)
+            && look_up_a_custom_element_registry(node).is_none())
 }
 
 /// Step 2 of cloning a single node `element`, with `document` and `fallback_registry`, but for step 2.6, which copies
@@ -73,7 +67,7 @@ fn clone_single_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     element: NodeRef,
-    fallback_registry: RawCustomElementRegistry,
+    fallback_registry: Option<CustomElementRegistry>,
 ) -> NodeRef {
     // 1. Let registry be node's custom element registry.
     let mut registry = look_up_a_custom_element_registry(element);
@@ -82,8 +76,7 @@ fn clone_single_element(
     //    fallbackRegistry.
     let keep_registry_null = keep_custom_element_registry_null(element);
     if registry.is_none() && !keep_registry_null {
-        // SAFETY: The caller of the clone keeps the fallback registry alive.
-        registry = unsafe { fallback_registry.get() };
+        registry = fallback_registry;
     }
 
     // 3. If registry is a global custom element registry, then set registry to document's effective global custom
@@ -102,7 +95,7 @@ fn clone_single_element(
     // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
     // NB: It is false for a new element.
     if keep_registry_null {
-        set_keep_custom_element_registry_null(copy, true);
+        set_keep_custom_element_registry_null(main_thread, copy, true);
     }
     copy
 }
@@ -138,10 +131,12 @@ impl Cloning<'_> {
     }
 
     /// The fallback registry a copy is made with, which is null where `uses_fallback_registry` says so.
-    fn fallback_registry(&self, uses_fallback_registry: bool) -> RawCustomElementRegistry {
-        match uses_fallback_registry {
-            true => self.fallback_registry,
-            false => RawCustomElementRegistry::null(),
+    fn fallback_registry(&self, uses_fallback_registry: bool) -> Option<CustomElementRegistry> {
+        // SAFETY: The caller of the clone keeps the fallback registry alive.
+        if uses_fallback_registry {
+            unsafe { self.fallback_registry.get() }
+        } else {
+            None
         }
     }
 }
@@ -227,20 +222,16 @@ fn clone_and_append(
     //     copy first.
     // OPTIMIZATION: The copy of an element that holds nothing the cloning steps of other specifications copy is made in
     //               one go, and they then have nothing to do.
+    let fallback_registry = cloning.fallback_registry(uses_fallback_registry);
     let mut runs_cloning_steps = true;
     let copy = match node_objects::clone_single_node(main_thread, cloning.document, node) {
         Some(copy) => copy,
-        None => match element_objects::clone_element(main_thread, cloning.document, node, uses_fallback_registry) {
+        None => match element_objects::clone_element(main_thread, cloning.document, node, fallback_registry) {
             Some(copy) => {
                 runs_cloning_steps = false;
                 copy
             }
-            None if node.is_element() => clone_single_element(
-                main_thread,
-                cloning.document,
-                node,
-                cloning.fallback_registry(uses_fallback_registry),
-            ),
+            None if node.is_element() => clone_single_element(main_thread, cloning.document, node, fallback_registry),
             None => hooks::clone_single_node(main_thread, cloning.exception, cloning.document, node, subtree)
                 .ok_or(CloneError::Threw)?,
         },

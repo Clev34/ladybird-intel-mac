@@ -22,8 +22,11 @@
             if (message.kind === "held" && message.url === urls.held) resolve();
         })
     );
-    let headersOfAbortedSent;
-    const headersOfAbortedWereSent = new Promise(resolve => (headersOfAbortedSent = resolve));
+    const serverReceivedRequest = new Promise(resolve =>
+        addEventListener("message", event => {
+            if (event.source === parent && event.data === "abort") resolve();
+        })
+    );
     const describe = {
         onSendHeaders: details => `${details.requestHeaders === undefined ? "no headers" : "headers"}`,
         onAuthRequired: details =>
@@ -34,8 +37,15 @@
             const contentType = details.responseHeaders?.find(header => header.name.toLowerCase() === "content-type");
             return `${details.statusCode} ${contentType?.value}`;
         },
-        onErrorOccurred: details => details.error,
+        onErrorOccurred: details => {
+            const ip = ["127.0.0.1", "::1"].includes(details.ip) ? "loopback" : details.ip;
+            return `${details.error} (${"ip" in details ? ip : "no IP"})`;
+        },
     };
+    // NB: No request is of a tab or a window with such an ID.
+    let otherTabRequests = 0;
+    browser.webRequest.onCompleted.addListener(() => ++otherTabRequests, { ...filter, tabId: 999999 });
+    browser.webRequest.onCompleted.addListener(() => ++otherTabRequests, { ...filter, windowId: 999999 });
     for (const event of Object.keys(describe)) {
         const extraInfoSpec = {
             onSendHeaders: ["requestHeaders"],
@@ -51,9 +61,6 @@
                 (documentsOf[name] ??= new Set()).add(`${details.documentUrl} ${details.initiator}`);
                 if (event === "onCompleted" || event === "onErrorOccurred" || event === "onBeforeRedirect")
                     lastEventOf[name]();
-                if (event === "onSendHeaders" && name === "aborted") headersOfAbortedSent();
-                // NB: A blocking listener of onAuthRequired cannot answer, so this leaves the response alone.
-                if (event === "onAuthRequired") return { cancel: true };
             },
             filter,
             extraInfoSpec
@@ -65,7 +72,7 @@
     location.hash = "changed";
 
     for (const name of Object.keys(urls)) {
-        if (name === "target" || name === "manualTarget" || name === "frameTarget") continue;
+        if (name === "target" || name === "endedTarget" || name === "manualTarget" || name === "frameTarget") continue;
         if (name === "frame") {
             // NB: A frame follows the redirect of its navigation to another site.
             const iframe = document.createElement("iframe");
@@ -84,18 +91,24 @@
         try {
             // NB: The server holds the response to this request until the test lets it go, so the page stops it.
             const controller = new AbortController();
-            if (name === "aborted") headersOfAbortedWereSent.then(() => controller.abort());
+            if (name === "aborted") serverReceivedRequest.then(() => controller.abort());
             if (name === "held") requestWasHeld.then(() => controller.abort());
             // NB: A redirect that the page does not follow ends the request, so a later request for its target is
             //     another one.
             const redirect = name === "manual" ? "manual" : "follow";
-            const response = await fetch(urls[name], { signal: controller.signal, redirect });
+            const response = await fetch(urls[name], {
+                signal: controller.signal,
+                redirect: name === "manualStopped" ? "manual" : redirect,
+            });
             result = `${response.status}`;
+            // NB: The page stops the load of a redirect that it does not follow.
+            if (name === "manualStopped") controller.abort();
         } catch (error) {
             result = error.name;
         }
         await finished[name];
         if (name === "redirect") await finished.target;
+        if (name === "ended") await finished.endedTarget;
         if (name === "held") await browser.runtime.sendMessage({ kind: "cancel held", url: urls.held });
         lines.push(`${name}: ${result}`);
         for (const line of events[name]) lines.push(`    ${line}`);
@@ -103,9 +116,10 @@
             const expected = `${location.href} ${location.origin}`;
             lines.push(`    document of each event: ${[...documentsOf.completed].join() === expected}`);
         }
-        if (name === "redirect") {
-            for (const line of events.target) lines.push(`    target: ${line}`);
-            const ids = new Set([...requestIds.redirect, ...requestIds.target]);
+        if (name === "redirect" || name === "ended") {
+            const target = name === "redirect" ? "target" : "endedTarget";
+            for (const line of events[target]) lines.push(`    target: ${line}`);
+            const ids = new Set([...requestIds[name], ...requestIds[target]]);
             lines.push(`    one requestId for both: ${ids.size === 1}`);
         }
         if (name === "manual") {
@@ -116,5 +130,6 @@
             lines.push(`    another requestId for it: ${ids.size === 2}`);
         }
     }
+    lines.push(`requests of another tab or window: ${otherTabRequests}`);
     parent.postMessage(lines, "*");
 })();

@@ -46,6 +46,7 @@ pub(crate) static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObj
     is_cacheable_for_inherited_property: None,
     error_data: None,
     get_indexed_value: None,
+    has_own_index: None,
     preserve_identity: Some(web_bindings_preserve_identity_of_platform_object),
 };
 
@@ -311,7 +312,7 @@ pub(crate) unsafe fn initialize_location_object(wrapper: *mut JSObject) {
     let realm = wrapper.shape().realm();
 
     // 2. Let valueOf be location's relevant realm.[[Intrinsics]].[[%Object.prototype.valueOf%]].
-    let value_of_key = PropertyKey::from_utf8("valueOf");
+    let value_of_key = const { PropertyKey::from_constant_string("valueOf") };
     let value_of_function = realm
         .intrinsics()
         .object_prototype(vm)

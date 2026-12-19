@@ -10,6 +10,7 @@
     },
     "permissions": [
         "alarms",
+        "browserSettings",
         "contextMenus",
         "declarativeNetRequest",
         "dns",
@@ -17,12 +18,13 @@
         "notifications",
         "privacy",
         "publicSuffix",
+        "scripting",
         "storage",
         "webNavigation",
         "webRequest",
         "webRequestBlocking",
         "*://*.webrequest.localhost/*",
-        "http://*/static/Text/input/WebExtensions/*",
+        "http://*.shared.localhost/*",
         "*://*.executescript.localhost/*"
     ],
     "background": {
@@ -42,6 +44,13 @@
         }
     },
     "content_scripts": [
+        {
+            "matches": ["http://*.matching.executescript.localhost/*"],
+            "js": ["content/frame-origin.js"],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_origin_as_fallback": true
+        },
         {
             "matches": ["*://*.contentscript.localhost/*"],
             "exclude_globs": ["*excluded*"],

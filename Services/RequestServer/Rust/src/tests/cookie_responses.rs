@@ -100,7 +100,10 @@ fn adopt(
 }
 
 async fn stop_request(client: &mut TestClient, request_id: u64) {
-    client.post(request_server::messages::StopRequest { request_id });
+    client.post(request_server::messages::StopRequest {
+        request_id,
+        follows_redirect: false,
+    });
     client
         .wait_for_response(|response| match response {
             request_server::Message::StopRequestResponse(_) => Some(()),
@@ -1257,6 +1260,7 @@ fn cookies_stored_after_listener(
             before_send_headers: false,
             headers_received: true,
             finished: false,
+            request_body_url_patterns: Vec::new(),
         });
         client.post(cacheable_request(1));
         let finished = client.wait_for_request_finished(1);
@@ -1270,9 +1274,13 @@ fn cookies_stored_after_listener(
                         web_request_id: received.web_request_id,
                         cancel: false,
                         redirect_url: None,
+                        response_body: None,
+                        response_content_type: Default::default(),
                         replaces_headers: true,
                         headers: listen(&received.response_headers),
                         extension_request_id: 0,
+                        supplied_username: None,
+                        supplied_password: Default::default(),
                     });
                 }
                 request_server_control_client::Message::StoreResponseCookiesAndHstsPolicy(storage_request) => {

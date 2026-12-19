@@ -12,28 +12,13 @@
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/BackgroundSizeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ColorSchemeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ContentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CounterDefinitionsStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/OpacityValueStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Page/Page.h>
@@ -81,8 +66,6 @@ static_assert(alignof(RustStyleValueHandle) == alignof(StyleValueFFI::StyleValue
 static_assert(sizeof(Gfx::Color) == sizeof(u32));
 static_assert(to_underlying(ColorSyntax::Legacy) == 0);
 static_assert(to_underlying(ColorSyntax::Modern) == 1);
-static_assert(to_underlying(ShadowPlacement::Outer) == 0);
-static_assert(to_underlying(ShadowPlacement::Inner) == 1);
 static_assert(to_underlying(MixBlendMode::Normal) == 0);
 static_assert(to_underlying(Isolation::Auto) == 0);
 static_assert(sizeof(LineStyle) == sizeof(u8));
@@ -224,10 +207,6 @@ static_assert(to_underlying(StyleGroupIndex::Count) == 22);
 static_assert(to_underlying(TransformBox::ViewBox) == 4);
 static_assert(to_underlying(TransformStyle::Flat) == 0);
 static_assert(to_underlying(BackfaceVisibility::Visible) == 0);
-static_assert(to_underlying(FilterStyleValue::Kind::Blur) == 0);
-static_assert(to_underlying(FilterStyleValue::Kind::DropShadow) == 1);
-static_assert(to_underlying(FilterStyleValue::Kind::HueRotate) == 2);
-static_assert(to_underlying(FilterStyleValue::Kind::Color) == 3);
 static_assert(to_underlying(ColorStyleValue::ColorType::RGB) == 0);
 static_assert(to_underlying(ColorStyleValue::ColorType::HSL) == 4);
 static_assert(to_underlying(ColorStyleValue::ColorType::HWB) == 5);
@@ -235,18 +214,9 @@ static_assert(to_underlying(ColorSyntax::Legacy) == 0);
 static_assert(to_underlying(ColorSyntax::Modern) == 1);
 static_assert(to_underlying(StyleValueList::Separator::Space) == 0);
 static_assert(to_underlying(StyleValueList::Separator::Comma) == 1);
-static_assert(to_underlying(TimeUnit::Ms) == 0);
-static_assert(to_underlying(TimeUnit::S) == 1);
 static_assert(to_underlying(PaintOrder::Fill) == 0);
 static_assert(to_underlying(PaintOrder::Stroke) == 1);
 static_assert(to_underlying(PaintOrder::Markers) == 2);
-
-static NonnullRefPtr<StyleValue const> animation_style_value(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
-{
-    VERIFY(handle.pointer);
-    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(
-        static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer)));
-}
 
 Gfx::FontCascadeList const& ComputedValues::FontValues::font_list_value() const
 {
@@ -258,7 +228,7 @@ FontStyleKeyword ComputedValues::FontValues::font_style_keyword() const
 {
     if (!font_style.pointer)
         return FontStyleKeyword::Normal;
-    return animation_style_value(font_style)->as_font_style().font_style();
+    return static_cast<FontStyleKeyword>(static_cast<StyleValueFFI::StyleValueData const*>(font_style.pointer)->font_style.font_style);
 }
 
 Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_name_value() const
@@ -270,16 +240,11 @@ Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_
     return css_string_from_rust(&value->custom_ident.custom_ident);
 }
 
-static StyleValueFFI::StyleValueData const* first_animation_item_data(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
+bool ComputedValues::MiscInteractionValues::view_transition_name_is_match_element() const
 {
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer);
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
     VERIFY(value);
-    if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList
-        && value->value_list.separator == to_underlying(StyleValueList::Separator::Comma)) {
-        VERIFY(value->value_list.values.length() > 0);
-        return static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[0].pointer);
-    }
-    return value;
+    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::MatchElement;
 }
 
 static bool is_image(StyleValueFFI::StyleValueData const* data)
@@ -300,13 +265,15 @@ bool ComputedValues::InheritedListTableValues::has_list_style_image() const
 
 NonnullRefPtr<StyleValue const> ComputedValues::ContentValues::computed_content_value() const
 {
-    return animation_style_value(content);
+    VERIFY(content.pointer);
+    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(content.pointer)));
 }
 
 bool ComputedValues::ContentValues::content_is_normal() const
 {
-    auto value = animation_style_value(content);
-    return value->is_keyword() && value->to_keyword() == Keyword::Normal;
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(content.pointer);
+    VERIFY(value);
+    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::Normal;
 }
 
 bool ComputedValues::BackgroundValues::has_background_image() const
@@ -323,21 +290,27 @@ bool ComputedValues::BackgroundValues::has_background_image() const
     return false;
 }
 
-Optional<URL> ComputedValues::MaskValues::mask_url_value() const
+static Optional<URL> resource_url(void const* pointer)
 {
-    auto const* image = first_animation_item_data(mask_image);
-    if (image->tag == StyleValueFFI::StyleValueData::Tag::Url)
-        return url_from_rust_data(image->url._0->url, image->url._0->url_type, image->url._0->modifiers);
-    return {};
-}
-
-Optional<URL> ComputedValues::MaskValues::clip_path_value() const
-{
-    auto const* value_data = static_cast<StyleValueFFI::StyleValueData const*>(clip_path.pointer);
+    auto const* value_data = static_cast<StyleValueFFI::StyleValueData const*>(pointer);
     VERIFY(value_data);
     if (value_data->tag == StyleValueFFI::StyleValueData::Tag::Url)
         return url_from_rust_data(value_data->url._0->url, value_data->url._0->url_type, value_data->url._0->modifiers);
     return {};
+}
+
+Optional<URL> ComputedValues::MaskValues::mask_source_url() const
+{
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(mask_image.pointer);
+    VERIFY(value);
+    if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList && value->value_list.values.length() == 1)
+        return resource_url(value->value_list.values.pointer[0].pointer);
+    return resource_url(value);
+}
+
+Optional<URL> ComputedValues::MaskValues::clip_path_value() const
+{
+    return resource_url(clip_path.pointer);
 }
 
 ComputedValues::ComputedValues() = default;

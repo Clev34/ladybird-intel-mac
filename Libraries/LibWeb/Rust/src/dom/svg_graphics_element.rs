@@ -18,9 +18,11 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeKind;
 use crate::layout::svg_formatting_context::FfiAffineTransform;
+pub use crate::layout::svg_formatting_context::FfiSvgTextCharacterCell;
 use crate::painting::paint_read::GeometryRead as _;
 use crate::painting::paintable_geometry::{
-    absolute_rect_or_default, committed_svg_geometry, committed_svg_viewport_transform,
+    absolute_rect_or_default, committed_svg_geometry, committed_svg_text_character_cells,
+    committed_svg_viewport_transform,
 };
 use crate::painting::viewport_mapping::{ViewportSpace, resolved_viewport_mapping};
 use crate::stage::MainThread;
@@ -40,7 +42,7 @@ fn parent_or_shadow_host_element(node: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement
-fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
     // The ownerSVGElement IDL attribute represents the nearest ancestor ‘svg’ element.
     // On getting ownerSVGElement, the nearest ancestor ‘svg’ element is returned;
     // if the current element is the outermost svg element, then null is returned.
@@ -68,8 +70,21 @@ fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
     .find(|element| element.class_id().is_a(NodeClassId::SVGSVGElement))
 }
 
+/// The nearest ancestor svg element of the SVG element `element`, see owner_svg_element(), for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_svg_owner_svg_element(element: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { main_thread_and_node(element) };
+    // SAFETY: The ancestor is live as long as the element is.
+    owner_svg_element(element).map(|owner| unsafe { &*core::ptr::from_ref(owner.cell()) })
+}
+
 /// https://svgwg.org/svg2-draft/struct.html#TermOutermostSVGElement
-fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
     // The furthest ‘svg’ ancestor element that remains in the current SVG document fragment.
     let this = element.class_id().is_a(NodeClassId::SVGSVGElement).then_some(element);
     core::iter::successors(owner_svg_element(element), |&ancestor| owner_svg_element(ancestor))
@@ -78,7 +93,7 @@ fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
-fn viewport_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn viewport_element(element: NodeRef) -> Option<NodeRef> {
     core::iter::successors(element.parent(), |&node| node.parent_or_shadow_host()).find(|node| {
         // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport
         // The following elements establish new SVG viewports:
@@ -316,6 +331,30 @@ pub fn svg_graphics_element_get_screen_ctm(cx: impl OnMainThread, element: &Node
 pub fn svg_graphics_element_get_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
     let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     ctm(&mut main_thread, element)
+}
+
+/// The glyph cell of every addressable character within the text content element `element`, one per code unit of the
+/// character data in its subtree, in document order, as layout committed them. An element that isn't rendered has no
+/// committed box, and so no cells at all.
+/// https://svgwg.org/svg2-draft/text.html#TermAddressableCharacter
+pub fn svg_text_content_element_character_cells(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Vec<FfiSvgTextCharacterCell> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    hooks::prepare_geometry_read(&mut main_thread, element, GeometryRead::SVGTextContentElementTextQuery);
+    let Some(host) = host_of(&main_thread, element) else {
+        return Vec::new();
+    };
+    let Some(slot) = layout_node(&main_thread, host, element) else {
+        return Vec::new();
+    };
+    host.read_rows(forced_read(), false, |rows| {
+        rows.paintable_row_is_populated(slot)
+            .then(|| committed_svg_text_character_cells(rows, slot))
+            .flatten()
+            .map_or_else(Vec::new, |cells| cells.to_vec())
+    })
 }
 
 /// Writes the matrix that getCTM() answers for `element` to `out`, for C++, if it answers one.

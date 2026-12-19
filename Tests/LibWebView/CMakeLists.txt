@@ -90,8 +90,11 @@ set(TEST_SOURCES
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
     TestCrashReportDiagnostics.cpp
+    TestDNSSettings.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
+    TestExtension.cpp
+    TestExtensionNewTab.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
     TestForceDarkSettings.cpp
@@ -126,6 +129,7 @@ set(TEST_SOURCES
     TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
+    TestTabSettings.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )
@@ -188,6 +192,7 @@ if (NOT WIN32)
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
+        TestExtensionIdentity.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
         TestFindInPageResults.cpp
@@ -205,6 +210,7 @@ if (NOT WIN32)
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp
         TestNavigationStop.cpp
+        TestPasteShortcuts.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp

@@ -42,6 +42,7 @@ use super::attributes;
 use super::attributes::HTML_NAMESPACE;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_core::ElementCore;
+use super::element_factory::ElementRegistry;
 use super::element_steps;
 use super::element_steps::CreationStep;
 use super::node::NodeCell;
@@ -66,6 +67,7 @@ use super::prefix::ParentNodePrefix;
 use super::qualified_name::QualifiedNameImpl;
 use super::strings::units_contain_ascii;
 use super::strings::units_equal_ascii;
+use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -383,6 +385,11 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
             .event_target
             .wrappable
             .release_main_world_wrapper(objects.null_weak_impl);
+        if has_payload
+            && NodeClassId::of_cell(core::ptr::from_ref(object).cast::<c_void>()) == NodeClassId::HTMLLinkElement
+        {
+            crate::html::link::release(&main_thread, object.node());
+        }
         if has_payload || element.needs_cxx_destroy() {
             (objects.hooks.destroy)(object.node());
         }
@@ -426,6 +433,22 @@ unsafe extern "C" fn finalize(cell: *mut c_void) {
         if class_flags(cell) & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE != 0 || element_at(cell).needs_cxx_finalize() {
             (element_objects().hooks.finalize)(&*cell.cast::<NodeCell>());
         }
+    }
+}
+
+/// Finalizes an element of a class with a finalizer in Rust, which runs after finalize().
+///
+/// # Safety
+///
+/// Only LibGC calls it, with a dead element of a class whose objects Rust defines, on the main thread.
+unsafe extern "C" fn finalize_with_finalizer(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller. The element stays intact until the collector destroys it.
+    let element = unsafe {
+        finalize(cell);
+        NodeRef::from_cell_unchecked(NonNull::new_unchecked(cell.cast()))
+    };
+    if let Some(finalizer) = element_steps::finalizer(element.class_id()) {
+        finalizer(element);
     }
 }
 
@@ -501,7 +524,15 @@ fn type_info_of_class(class_id: NodeClassId, layout: NodeClassId) -> CellTypeInf
         cell_size >= type_info.cell_size && cell_size.is_multiple_of(type_info.alignment),
         "an element of a class is at least an object of its layout class"
     );
-    CellTypeInfo { cell_size, ..type_info }
+    let finalize = match element_steps::finalizer(class_id) {
+        Some(_) => Some(finalize_with_finalizer as unsafe extern "C" fn(*mut c_void)),
+        None => type_info.finalize,
+    };
+    CellTypeInfo {
+        cell_size,
+        finalize,
+        ..type_info
+    }
 }
 
 /// The type info of each class, by its index in RUST_OWNED_ELEMENT_CLASSES, which rust_dom_register_element_objects()
@@ -632,7 +663,7 @@ pub(super) fn create_element(
         vtable: vtables.vtable.addr() as u64,
         null_weak_impl: objects.null_weak_impl,
     };
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     let element = move |node| {
         let element = ElementPrefix::new(
             ParentNodePrefix::new(NodePrefix::new(
@@ -673,13 +704,13 @@ pub(super) fn create_element(
 /// The copy that "clone a single node" makes of the element `node` into `document`, but for its attributes, where Rust
 /// can make it without C++: where the class of `node` is one whose objects Rust defines, and the element holds nothing
 /// in the slots C++ keeps that cloning reads or that the cloning steps of other specifications copy. Otherwise none, and
-/// C++ makes the copy. `uses_fallback_registry` says whether the clone has a fallback registry, which is non-null.
+/// C++ makes the copy.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
 pub(super) fn clone_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     node: NodeRef,
-    uses_fallback_registry: bool,
+    fallback_registry: Option<CustomElementRegistry>,
 ) -> Option<NodeRef> {
     let index = RUST_OWNED_ELEMENT_CLASS_INDICES[node.class_id().index()];
     // NB: C++ constructs the payload of an element, and copies it in the cloning steps of its class.
@@ -717,10 +748,18 @@ pub(super) fn clone_element(
     //     that is global, and null otherwise, unless the fallback registry stands in for a null one.
     let uses_document_global_registry =
         element.core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0;
-    if !uses_document_global_registry && uses_fallback_registry {
-        return None;
-    }
-    let flags = if uses_document_global_registry && document.document_core().custom_element_registry_is_global() {
+    // When importing from a template the source registry is often null and the fallback is the destination's
+    // global registry. Both cloning with that fallback and cloning with a global registry set the same flag.
+    let uses_global_registry = if uses_document_global_registry {
+        document.document_core().custom_element_registry_is_global()
+    } else {
+        match ElementRegistry::new(document, fallback_registry) {
+            ElementRegistry::GlobalRegistryOfDocument => true,
+            ElementRegistry::Other(None) => false,
+            ElementRegistry::Other(Some(_)) => return None,
+        }
+    };
+    let flags = if uses_global_registry {
         ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY
     } else {
         0

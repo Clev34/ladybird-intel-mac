@@ -22,13 +22,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use liburl_rust::{BasicParseOptions, basic_parse};
 use serde_json::{Map, Value, json};
 
+use liburl_rust::{BasicParseOptions, basic_parse};
+
 use super::manifest::Manifest;
+use super::parse_url;
 use super::popup;
 use super::registry::Extension;
-use super::tabs::bounded_title;
+use super::tabs::{bounded_title, details};
 use super::toolbar;
 use super::ui_text::{self, MAX_BADGE_LENGTH, MAX_TITLE_LENGTH};
 
@@ -83,8 +85,10 @@ struct Values {
 pub struct Resolved<'a> {
     pub title: &'a str,
     pub badge_text: &'a str,
-    pub badge_background_color: [u8; 4],
-    pub badge_text_color: [u8; 4],
+    /// The colors of the badge, if the extension set them: otherwise the browser picks its own. A color that the
+    /// extension set may be transparent.
+    pub badge_background_color: Option<[u8; 4]>,
+    pub badge_text_color: Option<[u8; 4]>,
     pub enabled: bool,
     pub popup_url_path: Option<&'a str>,
     /// Whether the popup is one that the extension set, rather than that of the manifest.
@@ -115,11 +119,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn unchanged(result: Value) -> Self {
+    pub(super) fn unchanged(result: Value) -> Self {
         Self { result, changed: false }
     }
 
-    fn changed() -> Self {
+    pub(super) fn changed() -> Self {
         Self {
             result: Value::Null,
             changed: true,
@@ -164,20 +168,11 @@ fn tab_id_of(value: &Value, tab_ids: &[u64]) -> Result<u64, String> {
     Ok(tab_id)
 }
 
-// The details of a setter, which are an object.
-fn required_details(arguments: &[Value]) -> Result<&Map<String, Value>, String> {
-    match arguments {
-        [Value::Object(details)] => Ok(details),
-        [_] => Err("The details are not an object".to_owned()),
-        _ => Err("Wrong number of arguments".to_owned()),
-    }
-}
-
 // The details of a getter, which are an object, or nothing.
 fn optional_details(arguments: &[Value]) -> Result<Option<&Map<String, Value>>, String> {
     match arguments {
         [] | [Value::Null] => Ok(None),
-        _ => required_details(arguments).map(Some),
+        _ => details(arguments).map(Some),
     }
 }
 
@@ -258,7 +253,7 @@ fn icon_of_image_data(image: &Value) -> Result<ActionIcon, String> {
 
 // The icon of setIcon(), from the images of each size that its imageData gives, as the page decoded them: the
 // smallest that is at least as wide as the toolbar's icons, or else the widest. Gives none for an imageData of null.
-fn icon_of_details(details: &Map<String, Value>) -> Result<Option<ActionIcon>, String> {
+pub(super) fn icon_of_details(details: &Map<String, Value>) -> Result<Option<ActionIcon>, String> {
     // NB: The page loads and decodes the images of paths, and sends their pixels.
     if details.contains_key("path") {
         return Err("The icon's path was not loaded".to_owned());
@@ -341,7 +336,7 @@ impl ActionState {
     //          extension's own URLs, as runtime.getURL() and getPopup() give them, names its file too.
     fn popup_url_path_of(&self, extension: &Extension, popup: &str) -> Result<String, String> {
         let not_a_file = || "The popup is not a file of the extension".to_owned();
-        let base_url = basic_parse(self.base_url.as_str(), BasicParseOptions::new()).ok_or_else(not_a_file)?;
+        let base_url = parse_url(self.base_url.as_str()).ok_or_else(not_a_file)?;
         let url =
             basic_parse(popup, BasicParseOptions::new().base_url(base_url.as_url_ref())).ok_or_else(not_a_file)?;
         if url.scheme() != base_url.scheme() || url.serialized_host() != base_url.serialized_host() {
@@ -365,12 +360,8 @@ impl ActionState {
                 .map_or("", String::as_str),
             badge_background_color: self
                 .value(tab_id, |values| values.badge_background_color.as_ref())
-                .copied()
-                .unwrap_or_default(),
-            badge_text_color: self
-                .value(tab_id, |values| values.badge_text_color.as_ref())
-                .copied()
-                .unwrap_or_default(),
+                .copied(),
+            badge_text_color: self.value(tab_id, |values| values.badge_text_color.as_ref()).copied(),
             enabled: self
                 .value(tab_id, |values| values.enabled.as_ref())
                 .copied()
@@ -452,8 +443,8 @@ impl ActionState {
                 let result = match function {
                     "getTitle" => json!(resolved.title),
                     "getBadgeText" => json!(resolved.badge_text),
-                    "getBadgeBackgroundColor" => json!(resolved.badge_background_color),
-                    "getBadgeTextColor" => json!(resolved.badge_text_color),
+                    "getBadgeBackgroundColor" => json!(resolved.badge_background_color.unwrap_or_default()),
+                    "getBadgeTextColor" => json!(resolved.badge_text_color.unwrap_or_default()),
                     _ => json!(self.popup_url(resolved.popup_url_path)),
                 };
                 Ok(Outcome::unchanged(result))
@@ -467,55 +458,46 @@ impl ActionState {
                 self.values_mut(tab_id).enabled = Some(function == "enable");
                 Ok(Outcome::changed())
             }
-            "setTitle" => {
-                let details = required_details(arguments)?;
+            "setTitle" | "setBadgeText" | "setBadgeBackgroundColor" | "setBadgeTextColor" | "setPopup" | "setIcon" => {
+                let details = details(arguments)?;
                 let tab_id = tab_of(Some(details), tab_ids)?;
-                let title = optional_value(details, "title", |value| string_of(value, "title"))?;
-                self.values_mut(tab_id).title = title;
-                Ok(Outcome::changed())
-            }
-            "setBadgeText" => {
-                let details = required_details(arguments)?;
-                let tab_id = tab_of(Some(details), tab_ids)?;
-                let text = optional_value(details, "text", |value| string_of(value, "text"))?;
-                self.values_mut(tab_id).badge_text = text;
-                Ok(Outcome::changed())
-            }
-            "setBadgeBackgroundColor" | "setBadgeTextColor" => {
-                let details = required_details(arguments)?;
-                let tab_id = tab_of(Some(details), tab_ids)?;
-                let color = optional_value(details, "color", color_of)?;
-                let values = self.values_mut(tab_id);
-                if function == "setBadgeBackgroundColor" {
-                    values.badge_background_color = color;
-                } else {
-                    // NB: Text that cannot be seen is no text color.
-                    if color.is_some_and(|color| color[3] == 0) {
-                        return Err("The color is not a color".to_owned());
+                match function {
+                    "setTitle" => {
+                        let title = optional_value(details, "title", |value| string_of(value, "title"))?;
+                        self.values_mut(tab_id).title = title;
                     }
-                    values.badge_text_color = color;
+                    "setBadgeText" => {
+                        let text = optional_value(details, "text", |value| string_of(value, "text"))?;
+                        self.values_mut(tab_id).badge_text = text;
+                    }
+                    "setBadgeBackgroundColor" => {
+                        let color = optional_value(details, "color", color_of)?;
+                        self.values_mut(tab_id).badge_background_color = color;
+                    }
+                    "setBadgeTextColor" => {
+                        let color = optional_value(details, "color", color_of)?;
+                        // NB: Text that cannot be seen is no text color.
+                        if color.is_some_and(|color| color[3] == 0) {
+                            return Err("The color is not a color".to_owned());
+                        }
+                        self.values_mut(tab_id).badge_text_color = color;
+                    }
+                    "setPopup" => {
+                        let popup = optional_value(details, "popup", |value| {
+                            let path = value.as_str().ok_or_else(|| "The popup is not a string".to_owned())?;
+                            // NB: An empty popup is none, so that a click fires onClicked.
+                            if path.is_empty() {
+                                return Ok(None);
+                            }
+                            self.popup_url_path_of(extension, path).map(Some)
+                        })?;
+                        self.values_mut(tab_id).popup = popup;
+                    }
+                    _ => {
+                        let icon = icon_of_details(details)?;
+                        self.values_mut(tab_id).icon = icon.map(Rc::new);
+                    }
                 }
-                Ok(Outcome::changed())
-            }
-            "setPopup" => {
-                let details = required_details(arguments)?;
-                let tab_id = tab_of(Some(details), tab_ids)?;
-                let popup = optional_value(details, "popup", |value| {
-                    let path = value.as_str().ok_or_else(|| "The popup is not a string".to_owned())?;
-                    // NB: An empty popup is none, so that a click fires onClicked.
-                    if path.is_empty() {
-                        return Ok(None);
-                    }
-                    self.popup_url_path_of(extension, path).map(Some)
-                })?;
-                self.values_mut(tab_id).popup = popup;
-                Ok(Outcome::changed())
-            }
-            "setIcon" => {
-                let details = required_details(arguments)?;
-                let tab_id = tab_of(Some(details), tab_ids)?;
-                let icon = icon_of_details(details)?;
-                self.values_mut(tab_id).icon = icon.map(Rc::new);
                 Ok(Outcome::changed())
             }
             _ => Err(format!("{function}() is not supported")),
@@ -630,6 +612,7 @@ mod tests {
         let mut state = ActionState::new(&extension).unwrap();
         let get = |state: &mut ActionState| call(state, &extension, "getBadgeBackgroundColor", json!([{}]));
         assert_eq!(get(&mut state), Ok(json!([0, 0, 0, 0])));
+        assert_eq!(state.resolved(None).badge_background_color, None);
         call(
             &mut state,
             &extension,
@@ -638,6 +621,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get(&mut state), Ok(json!([1, 2, 3, 255])));
+        // NB: A transparent color that the extension set is no unset color, which the browser picks.
+        call(
+            &mut state,
+            &extension,
+            "setBadgeBackgroundColor",
+            json!([{ "color": [0, 0, 0, 0] }]),
+        )
+        .unwrap();
+        assert_eq!(state.resolved(None).badge_background_color, Some([0, 0, 0, 0]));
         for color in [json!([1, 2, 3]), json!([1, 2, 3, 256]), json!("red"), json!({})] {
             assert_eq!(
                 call(

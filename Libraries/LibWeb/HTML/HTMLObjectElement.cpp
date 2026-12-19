@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
@@ -13,7 +12,6 @@
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/DocumentLoading.h>
@@ -37,6 +35,7 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 
@@ -464,6 +463,8 @@ void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastru
                 .source_document = document(),
                 .history_handling = NavigationHistoryBehavior::Replace,
             }));
+        } else if (response.url().has_value()) {
+            content_navigable_completely_finished_loading();
         }
 
         // The object element represents its content navigable.
@@ -543,7 +544,7 @@ void HTMLObjectElement::load_image()
     web_rust_image_client_unregister(this, &m_image_provider_core.registered_image_data);
     m_image_provider_core.resource_request = HTML::SharedResourceRequest::get_or_create(document(), *url, HTML::CORSSettingAttribute::NoCORS).ptr();
     // An image representation has a box only once the new request has image data.
-    CSS::record_element_box_kind(*this);
+    CSS::StyleEngineFFI::style_engine_record_element_facts(this, CSS::StyleEngineFFI::ELEMENT_FACTS_BOX_KIND);
     CSS::record_element_replaced_content_input(*this);
     resource_request()->add_callbacks(
         GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
@@ -591,19 +592,12 @@ void HTMLObjectElement::update_layout_and_child_objects(Representation represent
 
     m_representation = representation;
     // The representation decides which box the element asks for, and what that box is sized from.
-    CSS::record_element_box_kind(*this);
+    CSS::StyleEngineFFI::style_engine_record_element_facts(this, CSS::StyleEngineFFI::ELEMENT_FACTS_BOX_KIND);
     CSS::record_element_replaced_content_input(*this);
 
     // NB: The parent is a shadow root for an object at the top of a shadow tree, so it's not always an element.
     if (auto parent = this->parent())
         parent->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLObjectElementUpdateLayoutAndChildObjects);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
-i32 HTMLObjectElement::default_tab_index_value() const
-{
-    // See the base function for the spec comments.
-    return 0;
 }
 
 void HTMLObjectElement::set_natural_size_of_content_document(CSS::SizeWithAspectRatio const& natural_size)

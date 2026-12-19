@@ -441,7 +441,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         executable: u32,
         cache: u32,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (base, key, source) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
         let output = self.output(node);
@@ -470,11 +469,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_entry_type_add_own_property as i32,
             add,
         );
-        self.masm.load8(
-            scratch,
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(entry, layout.property_lookup_cache_entry_writes_data_property as i32),
+            fail,
         );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, fail);
         // NB: The address uses the scratch register, so the tag check must not.
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
@@ -499,6 +498,42 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             stored,
         );
         self.masm.bind(stored);
+        self.masm.move_imm32(output, 1);
+        self.bind_probe_failure(output, 0, failure, done);
+        Ok(())
+    }
+
+    /// A `ProbeFieldDefinition` node: an entry of the property lookup cache
+    /// for the addition of a field of the constructor in input 1.
+    pub(in crate::codegen) fn emit_probe_field_definition(
+        &mut self,
+        node: NodeId,
+        executable: u32,
+        cache: u32,
+    ) -> Result<(), CompileFailure> {
+        let (base, key, source) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
+        let output = self.output(node);
+        let registers = CacheRegisters {
+            object: self.temp(node, 0),
+            shape: self.temp(node, 1),
+            entry: self.temp(node, 2),
+        };
+        let storage = self.temp(node, 3);
+        let (failure, done) = (self.probe_failure_label(), self.masm.new_label());
+        let fail = failure.0;
+        self.unbox_object_or_branch(registers.object, base, fail);
+        // NB: The embedder has a say in what gets private elements.
+        self.masm.load16(
+            registers.shape,
+            &Address::new(registers.object, self.runtime.offsets.object_flags as i32),
+        );
+        let platform_object = u32::from(self.runtime.layout.object_flag_is_platform_object);
+        self.masm
+            .branch_test32(Condition::NonZero, registers.shape, platform_object, fail);
+        let key = MegamorphicKey::Keyed { key };
+        self.probe_cache_entry(&registers, executable, cache, key, fail)?;
+        let fields = self.site_addition_entry_fields();
+        self.emit_add_own_property(node, &registers, fields, source, storage, fail);
         self.masm.move_imm32(output, 1);
         self.bind_probe_failure(output, 0, failure, done);
         Ok(())
@@ -531,7 +566,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             miss: failure.0,
         });
         self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, scratch, failure.0);
-        if own && self.graph.node(node).inputs.len() == 4 {
+        // An own property also answers `in`, even when the loop iterates over
+        // a different object of the same shape.
+        if self.graph.node(node).inputs.len() == 4 {
             let probe_cache = self.masm.new_label();
             self.emit_unbox_cell(registers.object, object);
             self.emit_enumerated_property(

@@ -9,7 +9,12 @@
 #include <AK/JsonObject.h>
 #include <AK/NeverDestroyed.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ViewImplementation.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ExtensionsUI.h>
 
 namespace WebView {
@@ -32,6 +37,16 @@ static Optional<String> id_of(JsonValue const& data)
     return *id;
 }
 
+// The loaded extension with the ID, if it has an options page.
+static RefPtr<Extension> extension_with_options_page(StringView id)
+{
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (extension->is_loaded() && extension->id() == id && extension->options_url().has_value())
+            return extension;
+    }
+    return {};
+}
+
 void ExtensionsUI::register_interfaces()
 {
     s_open_pages->set(this);
@@ -45,11 +60,32 @@ void ExtensionsUI::register_interfaces()
             return;
         Application::the().set_installed_extension_enabled(*id, *enabled);
     });
+    register_interface("setPrivateBrowsingAllowed"sv, [](auto const& data) {
+        auto id = id_of(data);
+        auto allowed = data.is_object() ? data.as_object().get_bool("allowed"sv) : Optional<bool> {};
+        if (!id.has_value() || !allowed.has_value())
+            return;
+        (void)Application::the().set_extension_private_browsing_allowed(*id, *allowed);
+    });
+    register_interface("review"sv, [](auto const& data) {
+        if (auto id = id_of(data); id.has_value())
+            Application::the().begin_extension_install(*id, Application::ExtensionInstallSource::Installed);
+    });
     register_interface("remove"sv, [](auto const& data) {
         auto id = id_of(data);
         if (!id.has_value())
             return;
         Application::the().remove_installed_extension(*id);
+    });
+    register_interface("openOptions"sv, [this](auto const& data) {
+        auto id = id_of(data);
+        auto extension = id.has_value() ? extension_with_options_page(*id) : nullptr;
+        if (!extension || !has_client())
+            return;
+        auto* page = client().page(page_id());
+        auto opener = page && page->displays_tab() ? Optional<ViewImplementation&> { page->view() } : Optional<ViewImplementation&> {};
+        if (auto result = ExtensionTabs::open_options_page(*extension, opener); result.is_error())
+            warnln("Could not open the options page of the extension {}: {}", *id, result.error());
     });
     register_interface("installFromFile"sv, [](auto const&) {
         Application::the().choose_extension_to_install();
@@ -74,9 +110,16 @@ void ExtensionsUI::load_extensions()
         object.set("version"sv, extension.version);
         object.set("enabled"sv, extension.enabled);
         object.set("loaded"sv, extension.is_loaded);
+        object.set("canReview"sv, extension.can_review);
+        object.set("installTime"sv, extension.install_time);
+        if (extension.load_error.has_value())
+            object.set("loadError"sv, *extension.load_error);
         object.set("updatePending"sv, extension.is_update_pending);
         object.set("removed"sv, extension.removed);
         object.set("removalPending"sv, extension.is_removal_pending);
+        object.set("privateBrowsingAllowed"sv, extension.private_browsing_allowed);
+        object.set("privateBrowsingRefused"sv, extension.private_browsing_refused);
+        object.set("hasOptions"sv, extension_with_options_page(extension.id) != nullptr);
         // NB: What the extension may do is in the Hub's words, which the page shows as plain text.
         if (auto groups = Application::extension_registry().installed_permissions(extension.id); groups.is_error()) {
             // NB: The page tells only that the permissions are unavailable. The details go to the terminal.

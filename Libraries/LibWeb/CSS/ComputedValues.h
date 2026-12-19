@@ -17,14 +17,11 @@
 #include <LibGfx/FontCascadeList.h>
 #include <LibGfx/InterpolationColorSpace.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibWeb/CSS/Angle.h>
-#include <LibWeb/CSS/ColumnCount.h>
 #include <LibWeb/CSS/CountersSet.h>
 #include <LibWeb/CSS/Display.h>
 #include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/LengthBox.h>
 #include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
@@ -33,11 +30,9 @@
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
-#include <LibWeb/CSS/StyleValues/ShadowStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
-#include <LibWeb/CSS/Time.h>
+#include <LibWeb/CSS/TransformFunctions.h>
 #include <LibWeb/CSS/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/StyleEngineRustFFI.h>
@@ -53,43 +48,9 @@ namespace Web::CSS {
 
 class AnimatedProperties;
 
-class ComputedFilterView {
-public:
-    explicit ComputedFilterView(ComputedValuesFFI::ComputedFilter const& filter)
-        : m_filter(filter)
-    {
-    }
-
-    bool has_filters() const { return m_filter.filter_list.pointer; }
-    bool is_none() const { return !has_filters(); }
-
-    // The computed filter list, or a null handle for none.
-    RustStyleValueHandle filter_list() const
-    {
-        if (!has_filters())
-            return {};
-        return RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(m_filter.filter_list.pointer));
-    }
-
-private:
-    ComputedValuesFFI::ComputedFilter const& m_filter;
-};
-
-class ComputedStyleWorkingSet;
 class ComputedStyleRecordView;
 class StyleComputer;
 class StyleScope;
-
-// https://drafts.csswg.org/css-contain-2/#containment-types
-struct Containment {
-    bool size_containment : 1 { false };
-    bool inline_size_containment : 1 { false };
-    bool layout_containment : 1 { false };
-    bool style_containment : 1 { false };
-    bool paint_containment : 1 { false };
-
-    bool operator==(Containment const&) const = default;
-};
 
 struct ContainerType {
     bool is_size_container : 1 { false };
@@ -395,7 +356,7 @@ public:
         static_assert(sizeof(RustStyleValueHandle) == sizeof(*handle));
         return style_value_from_handle(property_id, reinterpret_cast<RustStyleValueHandle const&>(*handle));
     }
-    LengthBox scroll_margin() const { return length_box(m_noninherited.misc_interaction->scroll_margin); }
+    ComputedValuesFFI::ComputedLengthBox const& scroll_margin() const { return m_noninherited.misc_interaction->scroll_margin; }
 
     ComputedValuesFFI::ResetBits reset_bits() const { return m_noninherited.reset_bits; }
 
@@ -412,8 +373,6 @@ public:
     double font_size_for_lengths() const { return m_inherited.font->font_size_for_lengths(); }
     double font_weight() const { return m_inherited.font->font_weight; }
     CSSPixels line_height() const { return m_inherited.font->line_height_used_value(); }
-
-    OutlineStyle outline_style() const { return static_cast<OutlineStyle>(m_noninherited.misc_layout->outline_style); }
 
     int math_depth() const { return m_inherited.font->math_depth; }
 
@@ -444,23 +403,6 @@ private:
         default:
             return nullptr;
         }
-    }
-
-    static LengthPercentageOrAuto length_percentage_or_auto(ComputedValuesFFI::ComputedLengthPercentageOrAuto const& value)
-    {
-        if (value.is_auto)
-            return LengthPercentageOrAuto::make_auto();
-        return LengthPercentage::view(value.value);
-    }
-
-    static LengthBox length_box(ComputedValuesFFI::ComputedLengthBox const& box)
-    {
-        return {
-            length_percentage_or_auto(box.top),
-            length_percentage_or_auto(box.right),
-            length_percentage_or_auto(box.bottom),
-            length_percentage_or_auto(box.left),
-        };
     }
 
     static size_t property_bitmap_index(PropertyID property_id)
@@ -567,16 +509,13 @@ public:
     struct EffectsValues : ComputedValuesFFI::EffectsValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::EffectsValues);
 
-        ComputedFilterView filter_value() const { return ComputedFilterView { filter }; }
-        ComputedFilterView backdrop_filter_value() const { return ComputedFilterView { backdrop_filter }; }
         MixBlendMode mix_blend_mode_value() const { return static_cast<MixBlendMode>(mix_blend_mode); }
     };
 
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
 
-        // The mask layer the first mask-image names by URL, if it does.
-        Optional<URL> mask_url_value() const;
+        Optional<URL> mask_source_url() const;
         // https://drafts.fxtf.org/css-masking/#the-clip-path
         // TODO: Support basic shapes and geometry boxes.
         Optional<URL> clip_path_value() const;
@@ -635,6 +574,7 @@ public:
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
         Optional<Utf16FlyString> view_transition_name_value() const;
+        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 

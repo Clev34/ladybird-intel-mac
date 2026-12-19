@@ -21,6 +21,7 @@ use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::TypedArrayElement;
+use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
 use crate::snapshot::keyed_feedback_bits::INT32_INDEX;
 use crate::snapshot::keyed_feedback_bits::KEY_KINDS_MASK;
@@ -53,7 +54,8 @@ impl GraphBuilder<'_, '_> {
     /// only int32 indices in bounds of one kind.
     fn speculated_elements_kind(&self, instruction: &Instruction) -> Option<ElementsKind> {
         let bits = self.keyed_feedback_bits(instruction)?;
-        if bits & KEY_KINDS_MASK != INT32_INDEX || bits & (OTHER_ELEMENTS | OUT_OF_BOUNDS) != 0 {
+        if bits & KEY_KINDS_MASK != INT32_INDEX || bits & (OTHER_ELEMENTS | OUT_OF_BOUNDS | DIRECT_INDEXED_GETTER) != 0
+        {
             return None;
         }
         let mut typed_arrays = self.typed_array_elements_seen(bits);
@@ -226,6 +228,32 @@ impl GraphBuilder<'_, '_> {
         Ok((storage, index))
     }
 
+    /// For `if (index in object) ... object[index]`, use the load's feedback to speculate that
+    /// the element is present. The same kind and bounds checks guard both operations, and a
+    /// failed check resumes at `in`, before looking up the property or converting the key.
+    pub(super) fn try_build_element_presence(
+        &mut self,
+        dst: Operand,
+        index: Operand,
+        object: Operand,
+    ) -> Result<bool, CompileFailure> {
+        let [branch, load, ..] = &self.function.instructions[self.function.instruction_index + 1..] else {
+            return Ok(false);
+        };
+        if !matches!(branch.instruction, Instruction::JumpFalse { condition, .. }
+            if condition == dst)
+            || !matches!(load.instruction, Instruction::GetByValue { base, property, .. }
+                if base == object && property == index)
+            || self.speculated_elements_kind(&load.instruction) != Some(ElementsKind::Packed)
+        {
+            return Ok(false);
+        }
+        self.element_access(ElementsKind::Packed, object, index)?;
+        let present = self.constant(crate::ir::value::TRUE);
+        self.write(dst, present)?;
+        Ok(true)
+    }
+
     /// Builds `dst = base[property]` as an element load, if the keyed
     /// feedback speculates on one elements kind. Returns false, having built
     /// nothing, otherwise.
@@ -236,6 +264,21 @@ impl GraphBuilder<'_, '_> {
         base: Operand,
         property: Operand,
     ) -> Result<bool, CompileFailure> {
+        // A host object's indexed getter has no ordinary indexed storage. Try its own bounds and class
+        // checks before falling back to a probe with a slow path at sites that have missed.
+        if let Some(bits) = self.keyed_feedback_bits(instruction)
+            && bits == INT32_INDEX | DIRECT_INDEXED_GETTER
+            && self.may_speculate(ExitKind::SlowPath)
+            && self.may_speculate(ExitKind::NotInt32)
+        {
+            let object = self.read(base)?;
+            let index = self.read_value(property)?;
+            let index = self.int32(index);
+            let value = self.emit(Op::ProbeDirectIndexedGetter, &[object, index], Some(Repr::Tagged));
+            let value = self.exit_if_empty(value, ExitKind::SlowPath);
+            self.write(dst, value)?;
+            return Ok(true);
+        }
         let Some(kind) = self.speculated_elements_kind(instruction) else {
             return Ok(false);
         };

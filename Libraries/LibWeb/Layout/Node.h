@@ -29,6 +29,12 @@ namespace Web::CSS {
 
 class InstalledStyle;
 
+namespace StyleEngineFFI {
+
+struct FfiAnimationInvalidation;
+
+}
+
 }
 
 namespace Web::Layout {
@@ -290,8 +296,12 @@ public:
     Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
     bool has_background_image() const { return style_group<CSS::ComputedValues::BackgroundValues>().has_background_image(); }
-    CSS::ComputedFilterView backdrop_filter() const { return style_group<CSS::ComputedValues::EffectsValues>().backdrop_filter_value(); }
-    CSS::ComputedFilterView filter() const { return style_group<CSS::ComputedValues::EffectsValues>().filter_value(); }
+    // The computed backdrop-filter list, or a null handle for none.
+    CSS::RustStyleValueHandle backdrop_filter() const
+    {
+        auto const* list = static_cast<CSS::StyleValueFFI::StyleValueData const*>(style_group<CSS::ComputedValues::EffectsValues>().backdrop_filter.filter_list.pointer);
+        return list ? CSS::RustStyleValueHandle::retained(list) : CSS::RustStyleValueHandle {};
+    }
     CSS::MixBlendMode mix_blend_mode() const { return style_group<CSS::ComputedValues::EffectsValues>().mix_blend_mode_value(); }
     float opacity() const { return style_group<CSS::ComputedValues::EffectsValues>().opacity; }
     Color color() const { return style_group<CSS::ComputedValues::InheritedTextValues>().color_value(); }
@@ -303,6 +313,7 @@ public:
     bool is_sticky_position() const;
 
     void apply_style(CSS::StyleRecordID);
+    void apply_animated_style(CSS::StyleRecordID, CSS::StyleEngineFFI::FfiAnimationInvalidation const&);
     void attach_style_resources();
     // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
     void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
@@ -326,6 +337,12 @@ public:
     void release_pinned_style_record();
 
 private:
+    enum class StyleImages {
+        Update,
+        Unchanged,
+    };
+    void apply_style(CSS::StyleRecordID, StyleImages);
+
     // NB: These take the style of the record where the caller holds it, which spares asking the engine for it.
     bool keeps_style_until_rebuilt(CSS::StyleRecordID, CSS::InstalledStyle const* = nullptr);
     virtual bool is_node_with_style() const final { return true; }

@@ -44,6 +44,10 @@ fn is_disabled_form_control(main_thread: &MainThread<'_>, node: NodeRef) -> bool
         && is_actually_disabled(main_thread, node)
 }
 
+pub(super) fn select_for_press(node: NodeRef) -> Option<NodeRef> {
+    shadow_including_inclusive_ancestors(node).find(|ancestor| ancestor.class_id() == NodeClassId::HTMLSelectElement)
+}
+
 /// Whether `node` is inside an element that is laid out as a button, which a press activates rather than selects.
 fn is_inside_button(node: NodeRef) -> bool {
     shadow_including_inclusive_ancestors(node).any(|node| {
@@ -64,7 +68,7 @@ fn is_inside_non_editable_draggable_element(main_thread: &MainThread<'_>, node: 
         .is_some_and(|draggable_element| !is_editable_or_editing_host(main_thread, draggable_element))
 }
 
-/// Whether the text at `node` has words that a dictionary lookup can select: whether `node` is outside buttons and file
+/// Whether the text at `node` has words that a dictionary lookup can find: whether `node` is outside buttons and file
 /// upload controls, which have only labels.
 fn has_words_to_look_up(node: NodeRef) -> bool {
     !shadow_including_inclusive_ancestors(node).any(|node| {
@@ -150,14 +154,19 @@ pub enum PressTargetQuery {
 pub unsafe extern "C" fn rust_html_press_target_query(node: &NodeCell, query: PressTargetQuery) -> bool {
     // SAFETY: Guaranteed by the caller.
     let (main_thread, node) = unsafe { main_thread_and_node(node) };
+    press_target_query(&main_thread, node, query)
+}
+
+/// The answer to `query` for `node`.
+pub(crate) fn press_target_query(main_thread: &MainThread<'_>, node: NodeRef, query: PressTargetQuery) -> bool {
     match query {
         PressTargetQuery::IsInsideButton => is_inside_button(node),
         PressTargetQuery::IsInsideNonEditableDraggableElement => {
-            is_inside_non_editable_draggable_element(&main_thread, node)
+            is_inside_non_editable_draggable_element(main_thread, node)
         }
         PressTargetQuery::HasWordsToLookUp => has_words_to_look_up(node),
-        PressTargetQuery::MiddlePressMayScroll => middle_press_may_scroll(&main_thread, node),
-        PressTargetQuery::IsMiddleClickPasteTarget => is_middle_click_paste_target(&main_thread, node),
+        PressTargetQuery::MiddlePressMayScroll => middle_press_may_scroll(main_thread, node),
+        PressTargetQuery::IsMiddleClickPasteTarget => is_middle_click_paste_target(main_thread, node),
     }
 }
 
@@ -232,7 +241,11 @@ pub unsafe extern "C" fn rust_html_target_for_click_event(
 
 /// The URL-like token around `offset` in the data of the Text node `text`, which a context menu press selects as a
 /// whole, as the offsets of its start and end, or none.
-fn context_menu_url_token(main_thread: &MainThread<'_>, text: NodeRef, offset: usize) -> Option<(usize, usize)> {
+pub(crate) fn context_menu_url_token(
+    main_thread: &MainThread<'_>,
+    text: NodeRef,
+    offset: usize,
+) -> Option<(usize, usize)> {
     let text = text.read(main_thread);
     if text.core().is_password_input_text() {
         return None;
@@ -280,34 +293,6 @@ fn context_menu_url_token(main_thread: &MainThread<'_>, text: NodeRef, offset: u
     (token_start..token_end)
         .any(|index| matches!(data.code_unit_at(index), 0x2e | 0x3a | 0x2f | 0x40))
         .then_some((token_start, token_end))
-}
-
-/// Whether a context menu press selects the text under it, which only one on macOS does.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_context_menu_press_selects_text() -> bool {
-    cfg!(target_os = "macos")
-}
-
-/// See context_menu_url_token(). Answers false where there is no token.
-///
-/// # Safety
-///
-/// The node must be a live Text node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_context_menu_url_token(
-    text: &NodeCell,
-    offset: usize,
-    start: &mut usize,
-    end: &mut usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, text) = unsafe { main_thread_and_node(text) };
-    let Some((token_start, token_end)) = context_menu_url_token(&main_thread, text, offset) else {
-        return false;
-    };
-    *start = token_start;
-    *end = token_end;
-    true
 }
 
 #[cfg(test)]

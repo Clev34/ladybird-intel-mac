@@ -20,6 +20,8 @@ use crate::layout::primitive_string::{DEFERRED_KIND_MASK, INTERNED_FLAG};
 pub use crate::layout::primitive_string::{DeferredKind, INLINE_STRING_CAPACITY, InlineString, PrimitiveString};
 use crate::layout::value::Value;
 use crate::layout_forward::Utf16StringSlot;
+use crate::runtime::abstract_operations::max_js_string_length;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -192,6 +194,14 @@ impl PrimitiveString {
         vm.heap().allocate(|_| Self::new(string))
     }
 
+    /// The string, or a RangeError if it is longer than a string can be.
+    pub fn try_create(vm: &Vm, string: Utf16String) -> ThrowCompletionOr<Gc<PrimitiveString>> {
+        if Utf16View::of_string(&string).length_in_code_units() > max_js_string_length() {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
+        }
+        Ok(Self::create(vm, string))
+    }
+
     /// Creates a string of ASCII characters.
     pub fn create_from_ascii(vm: &Vm, characters: &[u8]) -> Gc<PrimitiveString> {
         debug_assert!(characters.is_ascii());
@@ -203,14 +213,22 @@ impl PrimitiveString {
         Self::create_from_inline_characters(vm, inline_characters, characters.len())
     }
 
+    fn create_from_short_ascii(vm: &Vm, characters: &[u8], length: usize) -> Gc<PrimitiveString> {
+        debug_assert!((2..size_of::<usize>()).contains(&length));
+        let string = Utf16String::from_ascii_prefix(characters, length);
+        Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string))
+    }
+
     /// Creates a string of the first `length` of `characters`, which are ASCII.
     fn create_from_inline_characters(
         vm: &Vm,
         characters: [u8; INLINE_STRING_CAPACITY],
         length: usize,
     ) -> Gc<PrimitiveString> {
+        // The callers already handled empty strings and single ASCII characters.
+        debug_assert!((2..=INLINE_STRING_CAPACITY).contains(&length));
         if length < size_of::<usize>() {
-            return Self::create(vm, Utf16String::from_ascii(&characters[..length]));
+            return Self::create_from_short_ascii(vm, &characters, length);
         }
         vm.heap().allocate(|_| InlineString::new(characters, length)).upcast()
     }
@@ -315,6 +333,14 @@ impl PrimitiveString {
         new_string
     }
 
+    /// The string of `string`, or a RangeError if it is longer than a string can be.
+    pub fn try_create_from_fly_string(vm: &Vm, string: &Utf16FlyString) -> ThrowCompletionOr<Gc<PrimitiveString>> {
+        if Utf16View::of_fly_string(string).length_in_code_units() > max_js_string_length() {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
+        }
+        Ok(Self::create_from_fly_string(vm, string))
+    }
+
     /// The interned string with these contents, see is_interned().
     pub fn create_interned(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
         let view = Utf16View::of_fly_string(string);
@@ -401,7 +427,7 @@ impl PrimitiveString {
         lhs: Gc<PrimitiveString>,
         rhs: Gc<PrimitiveString>,
     ) -> ThrowCompletionOr<Gc<PrimitiveString>> {
-        if rhs.length_in_utf16_code_units() >= u32::MAX as usize - lhs.length_in_utf16_code_units() {
+        if lhs.length_in_utf16_code_units() + rhs.length_in_utf16_code_units() > max_js_string_length() {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
         }
 
@@ -424,7 +450,7 @@ impl PrimitiveString {
         Ok(Self::concatenate_non_empty(vm, lhs, rhs))
     }
 
-    /// The concatenation of non-empty strings whose lengths add up to less than `u32::MAX`.
+    /// The concatenation of non-empty strings whose lengths add up to at most `MAX_JS_STRING_LENGTH`.
     pub(crate) fn concatenate_non_empty(
         vm: &Vm,
         lhs: Gc<PrimitiveString>,
@@ -470,14 +496,14 @@ impl PrimitiveString {
         // OPTIMIZATION: A few ASCII characters are copied rather than kept in their source, which a substring would keep
         //               alive and copy out of when resolved.
         if code_unit_length <= INLINE_STRING_CAPACITY
-            && string.deferred_kind() != DeferredKind::Rope
-            && let Utf16View::Ascii(characters) = string.utf16_string_view()
+            && let Some(characters) = string.flat_ascii_characters()
         {
+            let characters = &characters[code_unit_offset..];
+            if code_unit_length < size_of::<usize>() {
+                return Self::create_from_short_ascii(vm, characters, code_unit_length);
+            }
             let mut copied_characters = [0; INLINE_STRING_CAPACITY];
-            copy_few_bytes(
-                &mut copied_characters,
-                &characters[code_unit_offset..code_unit_offset + code_unit_length],
-            );
+            copy_few_bytes(&mut copied_characters, &characters[..code_unit_length]);
             return Self::create_from_inline_characters(vm, copied_characters, code_unit_length);
         }
 
@@ -497,7 +523,7 @@ impl PrimitiveString {
     }
 
     fn new_deferred(class: &'static Class, deferred_kind: DeferredKind, length_in_utf16_code_units: usize) -> Self {
-        assert!(length_in_utf16_code_units < u32::MAX as usize);
+        assert!(length_in_utf16_code_units <= max_js_string_length());
         Self {
             header: CellHeader::for_class(class),
             deferred_kind_and_flags: Cell::new(deferred_kind as u8),
@@ -507,7 +533,10 @@ impl PrimitiveString {
     }
 
     pub(crate) fn new(string: Utf16String) -> Self {
-        let length_in_utf16_code_units = Utf16View::of_string(&string).length_in_code_units() as u32;
+        let length_in_utf16_code_units = Utf16View::of_string(&string).length_in_code_units();
+        // NB: Callers that need to throw a RangeError must check the length before reaching this constructor.
+        assert!(length_in_utf16_code_units <= max_js_string_length());
+        let length_in_utf16_code_units = length_in_utf16_code_units as u32;
         Self {
             header: CellHeader::for_class(Self::CLASS),
             deferred_kind_and_flags: Cell::new(DeferredKind::None as u8),
@@ -588,7 +617,7 @@ impl PrimitiveString {
             return Ok(None);
         }
 
-        if property_key.is_string() && property_key.as_string() == vm.names.length.as_string() {
+        if property_key.is_string() && property_key.as_string() == NAMES.length.as_string() {
             return Ok(Some(Value::from_f64(self.length_in_utf16_code_units() as f64)));
         }
 
@@ -611,23 +640,29 @@ impl PrimitiveString {
 
     /// A view of the string's code units. A substring that is not resolved yet is viewed in the string it was taken
     /// from, so the view must not be held across anything that can collect garbage.
+    #[inline]
     pub fn utf16_string_view(&self) -> Utf16View<'_> {
-        if !self.has_utf16_string() {
-            if self.deferred_kind() == DeferredKind::Inline {
-                return Utf16View::Ascii(self.as_inline_string().characters());
-            }
-            if self.deferred_kind() == DeferredKind::Substring {
-                let substring = self.as_substring();
-                let source_string = substring.source_string();
-                // SAFETY: This substring keeps its source alive until it resolves, and resolving cannot collect
-                // garbage, so the source outlives every view a caller may hold without collecting.
-                let source_string = unsafe { source_string.as_non_null().as_ref() };
-                return source_string
-                    .utf16_string_view()
-                    .substring_view(substring.code_unit_offset(), self.length_in_utf16_code_units());
-            }
-            self.resolve_if_needed();
+        if let Some(string) = self.resolved_utf16_string() {
+            return Utf16View::of_string(string);
         }
+        self.unresolved_utf16_string_view()
+    }
+
+    fn unresolved_utf16_string_view(&self) -> Utf16View<'_> {
+        if self.deferred_kind() == DeferredKind::Inline {
+            return Utf16View::Ascii(self.as_inline_string().characters());
+        }
+        if self.deferred_kind() == DeferredKind::Substring {
+            let substring = self.as_substring();
+            let source_string = substring.source_string();
+            // SAFETY: This substring keeps its source alive until it resolves, and resolving cannot collect
+            // garbage, so the source outlives every view a caller may hold without collecting.
+            let source_string = unsafe { source_string.as_non_null().as_ref() };
+            return source_string
+                .utf16_string_view()
+                .substring_view(substring.code_unit_offset(), self.length_in_utf16_code_units());
+        }
+        self.resolve_if_needed();
         Utf16View::of_string(
             self.resolved_utf16_string()
                 .expect("a resolved string has its UTF-16 string"),
@@ -880,12 +915,16 @@ impl RopeString {
     }
 
     fn concatenation(&self) -> Utf16String {
-        let string =
-            if self.lhs().deferred_kind() != DeferredKind::Rope && self.rhs().deferred_kind() != DeferredKind::Rope {
-                concatenate(&[self.lhs().utf16_string_view(), self.rhs().utf16_string_view()])
-            } else {
-                self.concatenate_pieces()
-            };
+        let lhs = self.lhs();
+        let rhs = self.rhs();
+        let string = if lhs.deferred_kind() != DeferredKind::Rope && rhs.deferred_kind() != DeferredKind::Rope {
+            Utf16String::from_units_concatenation([
+                lhs.utf16_string_view().as_units(),
+                rhs.utf16_string_view().as_units(),
+            ])
+        } else {
+            self.concatenate_pieces()
+        };
         debug_assert_eq!(
             Utf16View::of_string(&string).length_in_code_units(),
             self.base.length_in_utf16_code_units()
@@ -932,22 +971,27 @@ impl RopeString {
         // needs only one pending subtree. Keep short chains entirely on the stack.
         let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
         let mut pieces = SmallVec::<[Utf16StringUnits<'_>; 16]>::new();
-        pending.push(self.lhs());
-        let mut current = self.rhs();
+        let mut current = Gc::from_ref(&self.base);
         loop {
+            let mut next = None;
             while current.deferred_kind() == DeferredKind::Rope {
+                // In a chain of appends the right side is already flat. Keep the left
+                // side at hand and only stack it if we descend into another rope.
+                if let Some(left) = next {
+                    pending.push(left);
+                }
                 let rope = current.as_rope_string();
-                pending.push(rope.lhs());
+                next = Some(rope.lhs());
                 current = rope.rhs();
             }
-            // SAFETY: This rope keeps its pieces alive until we finish concatenating.
-            // Taking their views and copying the characters cannot trigger a collection.
+            // SAFETY: The rope keeps its pieces alive until it resolves, and getting
+            // a view of one of them cannot collect garbage.
             let piece = unsafe { current.as_non_null().as_ref() };
             pieces.push(piece.utf16_string_view().as_units());
-            let Some(next) = pending.pop() else {
+            let Some(left) = next.or_else(|| pending.pop()) else {
                 break;
             };
-            current = next;
+            current = left;
         }
         Utf16String::from_units_concatenation(pieces.iter().rev().copied())
     }
