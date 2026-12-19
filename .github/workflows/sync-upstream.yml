@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  workflow: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -68,6 +69,9 @@ jobs:
           # use_caches input in setup
           grep -Fq "use_caches" .github/actions/setup/action.yml \
             || { echo "::error::setup use_caches input missing"; exit 1; }
+          # fork's xcode_version input survives in the build action
+          grep -Fq "xcode_version:" .github/actions/build/action.yml \
+            || { echo "::error::build action xcode_version input missing"; exit 1; }
           # Intel workflow + ad-hoc signing recipe
           grep -Fq 'use_caches: "true"' .github/workflows/macos-intel.yml \
             || { echo "::error::macos-intel use_caches wiring missing"; exit 1; }
@@ -81,3 +85,31 @@ jobs:
           set -euo pipefail
           git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             HEAD:refs/heads/${{ inputs.base }}
+
+      - name: Dispatch macos-intel.yml build
+        run: |
+          set -euo pipefail
+          # Bump the patch of the latest release for the DMG version. Fall back to
+          # 0.1.4 when no release exists yet (a 404 from /releases/latest is
+          # tolerated so the first sync does not fail). No 'gh' on this runner,
+          # so the GitHub REST API is called with curl + the runner token.
+          LATEST_TAG="$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)" || LATEST_TAG=""
+          NEXT="0.1.4"
+          if [ -n "${LATEST_TAG}" ]; then
+            LATEST_TAG="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH REST <<< "${LATEST_TAG}"
+            if [ -n "${MAJOR:-}" ] && [ -n "${MINOR:-}" ] && [[ "${PATCH:-}" =~ ^[0-9]+$ ]]; then
+              PATCH=$((PATCH + 1))
+              NEXT="${MAJOR}.${MINOR}.${PATCH}"
+            fi
+          fi
+          echo "::notice::Dispatching macos-intel.yml with version ${NEXT} on ref ${{ inputs.base }}"
+          curl -fsSL -X POST \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/macos-intel.yml/dispatches" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "{\"ref\": \"${{ inputs.base }}\", \"inputs\": {\"version\": \"${NEXT}\"}}"
