@@ -7,9 +7,13 @@ name: Sync upstream
 #
 # Off by default: it runs on a manual workflow_dispatch (and an optional daily
 # schedule, which a fork only honors once the owner enables scheduled workflows).
-# It never publishes a release and never touches macos-intel.yml. On success it
-# pushes the --no-ff merge commit straight to master (the 'base' input), keeping
-# the fork in sync without a pull-request review step.
+# On success it pushes the --no-ff merge commit straight to master (the 'base'
+# input), keeping the fork in sync without a pull-request review step, and then
+# calls macos-intel.yml as a reusable workflow to build the unsigned Intel .dmg
+# and publish it to a GitHub Release, bumping the patch of the latest release.
+# A same-repo 'uses:' call needs no 'workflow' scope, so the run only asks for
+# 'contents: write' (a 422 on the REST dispatch API comes from a 'workflow:
+# write' permission that is no longer required).
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +26,6 @@ on:
 
 permissions:
   contents: write
-  workflow: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,6 +34,8 @@ concurrency:
 jobs:
   sync:
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      version: ${{ steps.next-version.outputs.version }}
     steps:
       - name: Check out fork
         uses: actions/checkout@v7.0.1
@@ -86,7 +91,8 @@ jobs:
           git push "https://${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             HEAD:refs/heads/${{ inputs.base }}
 
-      - name: Dispatch macos-intel.yml build
+      - id: next-version
+        name: Compute next version
         run: |
           set -euo pipefail
           # Bump the patch of the latest release for the DMG version. Fall back to
@@ -106,10 +112,11 @@ jobs:
               NEXT="${MAJOR}.${MINOR}.${PATCH}"
             fi
           fi
-          echo "::notice::Dispatching macos-intel.yml with version ${NEXT} on ref ${{ inputs.base }}"
-          curl -fsSL -X POST \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/macos-intel.yml/dispatches" \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/json" \
-            -d "{\"ref\": \"${{ inputs.base }}\", \"inputs\": {\"version\": \"${NEXT}\"}}"
+          echo "version=${NEXT}" >> "${GITHUB_OUTPUT}"
+
+  macos-intel:
+    needs: sync
+    uses: ./.github/workflows/macos-intel.yml
+    with:
+      version: ${{ needs.sync.outputs.version }}
+      ref: ${{ inputs.base }}
