@@ -48,12 +48,18 @@ jobs:
           cd Build
           ninja -j$(nproc)
           
+      - name: Verify Build Output
+        run: |
+          ls -la Build/release/UI/Qt/
+          
       - name: Package Release
         run: |
-          # Create a package for the release
+          # Create a .dmg package for the release
           mkdir -p ladybird-intel-mac-release
           cp -r Build/release/UI/Qt/ladybird ladybird-intel-mac-release/
-          tar -czf ladybird-intel-mac-$(date +%Y-%m-%d).tar.gz -C ladybird-intel-mac-release .
+          
+          # Create a DMG file (macOS disk image)
+          hdiutil create -volname "Ladybird" -srcfolder ladybird-intel-mac-release -ov -format UDZO ladybird-intel-mac-$(date +%Y-%m-%d).dmg
           
       - name: Create Release
         id: create_release
@@ -77,6 +83,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ./ladybird-intel-mac-$(date +%Y-%m-%d).tar.gz
-          asset_name: ladybird-intel-mac-${{ github.run_number }}.tar.gz
-          asset_content_type: application/gzip
+          asset_path: ./ladybird-intel-mac-$(date +%Y-%m-%d).dmg
+          asset_name: ladybird-intel-mac-${{ github.run_number }}.dmg
+          asset_content_type: application/x-apple-diskimage
