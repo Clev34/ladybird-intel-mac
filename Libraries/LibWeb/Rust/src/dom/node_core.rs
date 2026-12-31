@@ -16,6 +16,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use libweb_html_tokenizer::parser::QuirksMode;
 use std::rc::Rc;
 
 use libgc_api::Trace;
@@ -555,9 +556,9 @@ impl TimerMember {
     }
 }
 
-/// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid out
-/// as the pointer C++ sees it as. C++ sets it as the engine starts tracking the tree, and the host lives as long as the
-/// document.
+/// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid
+/// out as the pointer C++ sees it as. Rust sets it as the engine starts tracking the tree, and the host lives as long
+/// as the document.
 #[repr(transparent)]
 pub struct StyleEngineHostField(Cell<*const DocumentHost>);
 
@@ -824,8 +825,7 @@ pub const DOCUMENT_VISIBILITY_STATE_HIDDEN: u8 = 1;
 /// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
 /// engine's state of it changes.
 pub const DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT: u8 = 1 << 0;
-/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case. C++ keeps it as
-/// the document's mode changes.
+/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case.
 /// https://dom.spec.whatwg.org/#concept-document-quirks
 pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
 /// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
@@ -925,6 +925,8 @@ pub enum DocumentLifecycleFlag {
     WillDeclarativelyRefresh = 1 << 4,
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-cannot-change-the-mode-flag
     ParserCannotChangeTheMode = 1 << 5,
+    /// https://dom.spec.whatwg.org/#concept-document-limited-quirks
+    InLimitedQuirksMode = 1 << 6,
 }
 
 #[repr(u8)]
@@ -1269,6 +1271,13 @@ pub struct DocumentCore {
     video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
+    /// Whether a scroll container of the document snapped its scroll, so that there may be snap areas. Never cleared.
+    pub(crate) may_have_scroll_snap_areas: Cell<bool>,
+    /// Whether a layout tree was built since the document last had none.
+    pub(crate) has_paint_state: Cell<bool>,
+    /// Whether an image box of the last layout update was handed an image that was already there, so that it lays out
+    /// again.
+    pub(crate) owed_image_arrived: Cell<bool>,
     /// The DOCUMENT_STYLE_UPDATE_* flags.
     style_update_flags: Cell<u8>,
     /// The viewport axes whose readers were invalidated since the last style update, as StyleEnvironmentChange.
@@ -1303,7 +1312,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 848);
+const _: () = assert!(size_of::<DocumentCore>() == 856);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1443,6 +1452,9 @@ impl DocumentCore {
             style_update_flags: Cell::new(0),
             invalidated_viewport_axes: Cell::new(0),
             page_darkness: Cell::new(PageDarkness::Unknown),
+            may_have_scroll_snap_areas: Cell::new(false),
+            has_paint_state: Cell::new(false),
+            owed_image_arrived: Cell::new(false),
             internal_ancestor_origin_objects_list: OptionalOriginListField::default(),
             node_navigable: WeakNavigableMember::null(),
             navigable_awaiting_activation: WeakNavigableMember::null(),
@@ -2210,8 +2222,13 @@ impl DocumentCore {
         &self.style_scope_flags
     }
 
+    pub(crate) fn set_style_engine_host(&self, host: &'static DocumentHost) {
+        self.style_engine_host.0.set(host);
+    }
+
     pub fn style_engine_host(&self) -> Option<&DocumentHost> {
-        // SAFETY: C++ points the field at the host of the document's style engine, which lives as long as the document.
+        // SAFETY: set_style_engine_host() points the field at the host of the document's style engine, which lives as
+        //         long as the document.
         unsafe { self.style_engine_host.0.get().as_ref() }
     }
 
@@ -2251,6 +2268,23 @@ impl DocumentCore {
     #[inline(always)]
     pub fn in_quirks_mode(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_IN_QUIRKS_MODE != 0
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-mode
+    pub(crate) fn mode(&self) -> QuirksMode {
+        if self.in_quirks_mode() {
+            QuirksMode::Yes
+        } else if self.has_lifecycle_flag(DocumentLifecycleFlag::InLimitedQuirksMode) {
+            QuirksMode::Limited
+        } else {
+            QuirksMode::No
+        }
+    }
+
+    /// Keeps `mode` as the mode of the document, see html::parser::set_document_mode().
+    pub(crate) fn set_mode(&self, mode: QuirksMode) {
+        self.set_rust_style_flag(DOCUMENT_STYLE_IN_QUIRKS_MODE, mode == QuirksMode::Yes);
+        self.set_lifecycle_flag(DocumentLifecycleFlag::InLimitedQuirksMode, mode == QuirksMode::Limited);
     }
 
     /// Whether the document's custom element registry is a global custom element registry.

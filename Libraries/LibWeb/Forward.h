@@ -262,7 +262,6 @@ class Attr;
 class CDATASection;
 class CharacterData;
 class Comment;
-class CommitMessages;
 class Document;
 class DocumentFragment;
 class DocumentObserver;
@@ -281,7 +280,6 @@ class ShadowRoot;
 class Text;
 class XMLDocument;
 
-enum class QuirksMode;
 enum class StyleEnvironmentChange : u8;
 using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 

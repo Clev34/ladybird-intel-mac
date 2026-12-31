@@ -485,8 +485,13 @@ fn number(bits: u64) -> Option<f64> {
     }
 }
 
-/// ToInt32 of a number.
+/// ToInt32 for the operands handled inline.
 fn to_int32(bits: u64) -> Option<i32> {
+    match bits {
+        value::TRUE => return Some(1),
+        value::FALSE | value::UNDEFINED | value::NULL | value::EMPTY => return Some(0),
+        _ => {}
+    }
     let number = number(bits)?;
     if !number.is_finite() {
         return Some(0);
@@ -1371,7 +1376,6 @@ fn fake_object_layout() -> RuntimeLayout {
         array_iterator_array: 0,
         array_iterator_index: 0,
         array_iterator_kind: 0,
-        array_iterator_kind_value: 0,
         proxy_object_class: 0,
         proxy_target: 0,
         proxy_handler: 0,

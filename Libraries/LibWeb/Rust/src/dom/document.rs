@@ -170,6 +170,14 @@ unsafe extern "C" {
     fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
     fn web_dom_document_relative_high_resolution_time(document: RawNodeRef, time: f64) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
+    fn web_dom_document_device_pixels_per_css_pixel_for_style(document: RawNodeRef) -> f64;
+}
+
+/// The device pixels per CSS pixel that the style of `document` resolves against, which for an SVG image are those of
+/// the page that shows it.
+pub(crate) fn device_pixels_per_css_pixel_for_style(document: NodeRef) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_device_pixels_per_css_pixel_for_style(document) }
 }
 
 /// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
@@ -1611,14 +1619,13 @@ pub struct DocumentPendingWork {
 pub enum DocumentLayoutStep {
     ObserveIntersectionsInLayoutInFlight,
     NoteStyleReadBetweenRenderingUpdates,
-    EnsureStyleEngineTracksTree,
     PrepareElementsForStyleComputation,
     DidDrainStyleUpdateBesideRenderingUpdate,
     /// Answers whether a read of an element's style wanted any, which may be there by now.
     RequestFontFacesWantedByStyleRead,
     RequestWantedFontFaces,
-    /// Answers whether an image or a font face that the last layout update went without may be there by now.
-    TakeOwedImageOrFontFace,
+    /// Answers whether a font face that the last layout update went without may be there by now.
+    TakeRequestedFontFace,
     HandSvgRootNaturalSizeToContainer,
     ReSnapScrollContainers,
     FlushPendingDomMutations,
@@ -2391,7 +2398,9 @@ fn update_layout_sampling(
     // update reached before can leave one behind again, so this settles.
     let update_style_and_layout = |main_thread: &mut MainThread<'_>| {
         update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
-        while layout_step(main_thread, document, DocumentLayoutStep::TakeOwedImageOrFontFace) {
+        while document.document_core().owed_image_arrived.take()
+            || layout_step(main_thread, document, DocumentLayoutStep::TakeRequestedFontFace)
+        {
             update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
         }
     };
@@ -2441,7 +2450,7 @@ fn update_style_and_layout_once(
     style_engine_begin_style_record_view_epoch(host);
 
     run_layout_update(
-        &main_thread.with_host(host),
+        &mut main_thread.with_host(host),
         host,
         begin_layout_read(document).1,
         &FfiLayoutUpdateInputs {

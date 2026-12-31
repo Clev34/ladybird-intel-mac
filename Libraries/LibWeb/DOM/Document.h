@@ -101,12 +101,6 @@ enum class TemporaryDocumentForFragmentParsing : u8 {
     Yes,
 };
 
-enum class QuirksMode {
-    No,
-    Limited,
-    Yes
-};
-
 using KnownLayoutStaleness = RustFFI::KnownLayoutStaleness;
 
 // The parts of the document's environment a style change moves, as the style engine's StyleEnvironment bits. Each
@@ -117,9 +111,6 @@ enum class StyleEnvironmentChange : u8 {
     DevicePixelRatio = 1 << 1,
     // The media features a value's if() or custom function may test.
     MediaFeatures = 1 << 2,
-    // What every element may compute from: the quirks mode, which only the parser and document.open() move, before
-    // the document holds an element.
-    Everything = 1 << 7,
 };
 AK_ENUM_BITWISE_OPERATORS(StyleEnvironmentChange);
 
@@ -289,12 +280,6 @@ public:
 
     void set_browsing_context(GC::Ptr<HTML::BrowsingContext>);
 
-    bool style_engine_tracks_tree() const { return m_document_core.style_engine_host; }
-    void ensure_style_engine_tracks_tree();
-
-    // The document's identity in the style mirror, which only names it as the root of the DOM child sequence.
-    void set_style_node_id(CSS::StyleNodeID);
-
     Page& page();
     Page const& page() const;
     GC::Ref<EventTarget> relevant_global_event_target() const { return m_relevant_global_event_target; }
@@ -405,8 +390,6 @@ public:
 
     // Writes the selection and find-in-page match states left stale to the paint state.
     void update_highlight_states_if_needed(Layout::BegunRead const&);
-    // What layout has told this document and the document has not acted on yet.
-    [[nodiscard]] CommitMessages& commit_messages() { return *m_commit_messages; }
 
     void invalidate_layout_tree(InvalidateLayoutTreeReason);
 
@@ -422,7 +405,7 @@ public:
     Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     bool has_committed_viewport_box() const;
 
-    bool has_paint_state() const { return m_has_paint_state; }
+    bool has_paint_state() const { return m_document_core.has_paint_state; }
     // Whether the last layout committed a box whose `content-visibility` is `auto`.
     bool has_boxes_with_auto_content_visibility() const;
 
@@ -436,11 +419,8 @@ public:
     HTML::ScriptRegistry& script_registry() { return m_script_registry; }
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
 
-    QuirksMode mode() const { return m_quirks_mode; }
-    bool in_quirks_mode() const { return m_quirks_mode == QuirksMode::Yes; }
-
-    bool in_limited_quirks_mode() const { return m_quirks_mode == QuirksMode::Limited; }
-    void set_quirks_mode(QuirksMode);
+    bool in_quirks_mode() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE; }
+    bool in_limited_quirks_mode() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::InLimitedQuirksMode); }
 
     // The used `color-scheme` of the element referencing this document, when it is an SVG being
     // used as an image. `prefers-color-scheme` inside such a document answers with it rather than
@@ -600,7 +580,6 @@ public:
     // asks for the flush as it mutates the tree.
     bool may_have_deferred_style_change_event() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT; }
     void set_needs_registered_properties_cache_update() { set_extra_flag(RustFFI::DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE, true); }
-    void set_needs_container_query_evaluation_after_layout(Element const& query_container);
     [[nodiscard]] bool has_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read) const;
 
     void set_needs_full_layout_tree_update();
@@ -751,8 +730,8 @@ public:
     void schedule_scroll_container_resnap() { m_needs_scroll_container_resnap = true; }
     void cancel_scheduled_scroll_container_resnap() { m_needs_scroll_container_resnap = false; }
     [[nodiscard]] bool needs_scroll_container_resnap() const { return m_needs_scroll_container_resnap; }
-    void set_may_have_scroll_snap_areas() { m_may_have_scroll_snap_areas = true; }
-    [[nodiscard]] bool may_have_scroll_snap_areas() const { return m_may_have_scroll_snap_areas; }
+    void set_may_have_scroll_snap_areas() { m_document_core.may_have_scroll_snap_areas = true; }
+    [[nodiscard]] bool may_have_scroll_snap_areas() const { return m_document_core.may_have_scroll_snap_areas; }
 
     // Whether a layout may move a scroll offset: it clamps those of what is scrolled, and snaps scroll containers.
     [[nodiscard]] bool layout_may_move_scroll_offsets() const;
@@ -782,10 +761,6 @@ public:
     // NB: libweb_rust keeps the top layer, see Rust/src/dom/top_layer.rs.
     bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
     // NB: The removal of a node of the document then tells its event handler, see EventHandler::did_remove_nodes_from().
-
-    // Whether the dependents of a size container whose box moved are computed again, as they are for its first few
-    // moves in a style stabilization epoch.
-    [[nodiscard]] bool note_size_container_moved_in_stabilization_epoch(CSS::StyleNodeID);
 
     // Does document represent an embedded svg img
     [[nodiscard]] bool is_decoded_svg() const { return m_document_core.is_decoded_svg; }
@@ -939,7 +914,6 @@ private:
     [[nodiscard]] bool has_layout_root() const { return has_layout_box(); }
     void tear_down_layout_tree();
 
-    bool needs_style_update_after_layout(Layout::BegunRead const& read);
     Layout::RustFFI::FfiLayoutUpdateHostCallbacks layout_update_host_callbacks();
     Layout::RustFFI::FfiPaintPreparationHostCallbacks paint_preparation_host_callbacks();
 
@@ -997,16 +971,11 @@ private:
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
-    NonnullOwnPtr<CommitMessages> m_commit_messages;
-    // Whether the document has built a layout tree since it last tore one down.
-    bool m_has_paint_state { false };
     mutable OwnPtr<RenderingStats> m_rendering_stats;
 
     GC::Ptr<Node> m_inspected_node;
 
     HTML::ScriptRegistry m_script_registry;
-
-    QuirksMode m_quirks_mode { QuirksMode::No };
 
     Optional<CSS::PreferredColorScheme> m_svg_image_color_scheme;
     bool m_decoded_svg_holds_foreign_content { false };
@@ -1048,12 +1017,8 @@ private:
     u64 m_timeline_declarations_generation { 0 };
 
     bool m_needs_scroll_container_resnap { false };
-    // Whether an image box handed the provider it owns after a layout update found its image already there, so it lays
-    // out again with it.
-    bool m_owed_image_provider_arrived_with_image { false };
     // Whether a layout update requested web faces its layout wanted, which may have resolved at once.
     bool m_requested_wanted_font_faces { false };
-    bool m_may_have_scroll_snap_areas { false };
     u64 m_wheel_event_listener_state_generation { 0 };
 
     // The hit-test items of the frame the document adopted last: their generation as the frame landed, and the

@@ -884,6 +884,7 @@ impl BranchCondition {
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
             | BranchCondition::Int32Value
+            | BranchCondition::Int32Payload
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
@@ -899,7 +900,7 @@ impl BranchCondition {
             | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
-            | BranchCondition::ArrayIterator
+            | BranchCondition::ArrayIterator(_)
             | BranchCondition::ProxyObject
             | BranchCondition::DataView
             | BranchCondition::TypedArray

@@ -3264,7 +3264,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::Shape(_) => unreachable!("only refinements of shape switch cases test one shape"),
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
-            BranchCondition::ArrayIterator => self.emit_branch_on_array_iterator(input, target, invert),
+            BranchCondition::ArrayIterator(kind) => self.emit_branch_on_array_iterator(input, kind, target, invert),
             BranchCondition::Date => self.emit_branch_on_date(node, target, invert),
             BranchCondition::ProxyObject => {
                 self.emit_load_class(scratch, input);
@@ -3343,6 +3343,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::Int32Value => {
                 self.branch_on_tag(when(Condition::Equal), input, value::INT32_TAG, scratch, target);
+            }
+            BranchCondition::Int32Payload => {
+                // NB: As signed bits, int32s, booleans, null and undefined are above every other
+                //     JS value. Keep NaN a double, as a boxed double passing this test must be an
+                //     exact int32 (see Int32ToFloat64 in simplification).
+                self.masm
+                    .branch64_imm(when(Condition::GreaterThan), input, value::CANONICAL_NAN as i64, target);
             }
             BranchCondition::Int32OrBoolean => {
                 // NB: The int32 tag follows the boolean tag.

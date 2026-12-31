@@ -27,6 +27,7 @@ pub use libjs_abi::locations::Locations;
 pub use dump::dump;
 pub use dump::node_text;
 pub use libjs_abi::Builtin;
+pub use libjs_abi::PropertyKind;
 pub use libjs_abi::SuspendKind;
 
 use ak::Zone;
@@ -175,8 +176,8 @@ pub enum BranchCondition {
     /// inheriting no elements from there.
     HoleFillableArray,
     /// The input is the `Repr::Pointer` of an object: is it an array
-    /// iterator over values, like `%Array.prototype.values%` makes?
-    ArrayIterator,
+    /// iterator of the given kind?
+    ArrayIterator(PropertyKind),
     /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
     /// object?
     ProxyObject,
@@ -218,6 +219,9 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it an int32 or a boolean, whose low
     /// 32 bits are its ToInt32 either way?
     Int32OrBoolean,
+    /// Is the tagged input an int32, a boolean, null or undefined?
+    /// Their low 32 bits give their ToInt32.
+    Int32Payload,
     /// The input is a tagged value: is it a double, a number that is no
     /// int32?
     Double,
@@ -682,7 +686,7 @@ define_ops! {
         CallIntrinsic {
             intrinsic: Intrinsic,
         },
-        /// Splices a plain packed array through the runtime, or returns the
+        /// Splices a plain dense array through the runtime, or returns the
         /// empty value without observable effects. Inputs: the tagged receiver,
         /// int32 start and delete count, and the tagged values to insert.
         /// The output is the array of the removed elements, or undefined
@@ -1344,9 +1348,9 @@ define_ops! {
             call: Option<u32>,
         },
         // Numbers and strings.
-        /// The `Repr::Int32` of the tagged input 0, which must be an int32: a
-        /// branch on `BranchCondition::Int32Value` decides that first. Of a
-        /// boolean (see `BranchCondition::Int32OrBoolean`), it is 0 or 1.
+        /// The low 32 bits of the tagged input as a `Repr::Int32`. The
+        /// preceding test decides whether it must be an int32 or may be
+        /// another value whose low bits are its ToInt32.
         UnboxInt32,
         /// The absolute value of the `Repr::Int32` input 0, which must not be
         /// `i32::MIN`, as a `Repr::Int32`.
@@ -1464,7 +1468,7 @@ define_ops! {
         // Arrays.
         /// Exits with `ExitKind::SlowPath` unless input 0 is an array that
         /// `Array.prototype.push` appends to without any observable step: an
-        /// extensible array with a writable length, no proxy target, with packed
+        /// extensible array with a writable length, no proxy target, with dense
         /// indexed storage or none yet, whose prototype is the realm's
         /// `%Array.prototype%`. The code depends on arrays inheriting no
         /// elements from there. Input 1 is the `CellAddress` of input 0. The
@@ -1485,11 +1489,11 @@ define_ops! {
         /// `Repr::Int32`.
         AppendElement,
         /// Takes the last element of the object at the `Repr::Pointer` input 0,
-        /// whose packed elements number one more than the `Repr::Int32` input 1,
+        /// whose dense elements number one more than the `Repr::Int32` input 1,
         /// which is below their capacity: stores the empty value in its place
         /// and counts the elements as input 1, like the runtime does where it
         /// keeps the elements (see `Object::truncate_indexed_elements()`). The
-        /// node's value is the element, as a tagged value.
+        /// node's value is the element or the empty value for a hole.
         PopElement,
         /// `Array.prototype.push` of the tagged input 1 to the array input 0, of
         /// a kind `CheckAppendableArray` accepts, through

@@ -46,13 +46,11 @@
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/AbstractElement.h>
-#include <LibWeb/DOM/CommitMessages.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentObserver.h>
@@ -307,7 +305,6 @@ RustFFI::OriginList* web_dom_document_internal_ancestor_origin_objects_list_crea
 void web_dom_document_initialize_for_a_new_browsing_context(Document& document, HTML::BrowsingContext& browsing_context, Element* embedder, HTML::CrossProcessId const& id)
 {
     document.set_id(id);
-    document.set_quirks_mode(QuirksMode::Yes);
     document.set_browsing_context(browsing_context);
     document.set_permissions_policy(HTML::create_a_permissions_policy(as_if<HTML::NavigableContainer>(embedder), document.origin()));
 }
@@ -417,7 +414,6 @@ Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relev
     : ParentNode(prefix)
     , m_page(page)
     , m_relevant_global_event_target(relevant_global_event_target)
-    , m_commit_messages(make<CommitMessages>(*this))
     , m_font_computer(*CSS::web_css_font_computer_create(*this, relevant_settings_object()))
     , m_temporary_document_for_fragment_parsing(temporary_document_for_fragment_parsing == TemporaryDocumentForFragmentParsing::Yes)
 {
@@ -450,9 +446,6 @@ void Document::create_style_computer()
 {
     m_style_computer = GC::Heap::the().allocate<CSS::StyleComputer>(*this);
     CSS::prepare_user_agent_rules(*this);
-    // NB: A quirks mode set before the style computer existed told no engine about it.
-    if (in_quirks_mode())
-        CSS::StyleEngineFFI::style_engine_set_fold_id_and_class_name_case(m_style_computer->style_engine().host(), true);
 }
 
 Layout::NodeArena& Document::layout_node_arena()
@@ -462,7 +455,7 @@ Layout::NodeArena& Document::layout_node_arena()
     if (!m_layout_node_arena) {
         m_layout_node_arena = make_ref_counted<Layout::NodeArena>(style_computer().style_engine().render_document());
         m_layout_node_arena->set_document({}, this);
-        Layout::register_layout_host(*m_layout_node_arena, *this);
+        Layout::RustFFI::document_host_set_document(m_layout_node_arena->host(), this);
         Layout::RustFFI::document_host_set_layout_update_host_callbacks(m_layout_node_arena->host(), layout_update_host_callbacks());
         Layout::RustFFI::document_host_set_paint_preparation_host(m_layout_node_arena->host(), paint_preparation_host_callbacks());
         Layout::RustFFI::FfiStyleRecordHostCallbacks style_record_host_callbacks {
@@ -534,7 +527,6 @@ void Document::populate_with_html_head_and_body()
 void Document::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    m_commit_messages->visit_edges(visitor);
     visitor.visit(m_web_extension_contexts);
     visitor.visit(m_page);
     visitor.visit(m_relevant_global_event_target);
@@ -647,11 +639,6 @@ Node* RustFFI::web_dom_document_create(Node* node, NodeClassId class_id, URL::FF
     }
 }
 
-void RustFFI::web_dom_document_copy_mode(Node* copy, Node* node)
-{
-    as<Document>(*copy).set_quirks_mode(as<Document>(*node).mode());
-}
-
 Element* Document::document_element()
 {
     return first_child_of_type<Element>();
@@ -723,7 +710,7 @@ void Document::tear_down_layout_tree()
     if (m_layout_node_arena)
         Layout::RustFFI::render_state_tear_down_layout_tree(m_layout_node_arena->host(), read);
     m_hit_test_items_on_screen = {};
-    m_has_paint_state = false;
+    m_document_core.has_paint_state = false;
     set_needs_full_layout_tree_update();
 }
 
@@ -841,21 +828,9 @@ void Document::invalidate_layout_tree(InvalidateLayoutTreeReason reason)
     tear_down_layout_tree();
 }
 
-// The style engine keeps the containers, and records their dependents once a full layout has committed their
-// boxes.
-void Document::set_needs_container_query_evaluation_after_layout(Element const& query_container)
-{
-    CSS::StyleEngineFFI::style_engine_note_size_container_needs_evaluation_after_layout(style_computer().style_engine().host(), query_container.style_node_id());
-}
-
 bool Document::has_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read) const
 {
     return CSS::StyleEngineFFI::style_engine_has_size_containers_needing_evaluation_after_layout(style_computer().style_engine().host(), &read);
-}
-
-bool Document::note_size_container_moved_in_stabilization_epoch(CSS::StyleNodeID style_node)
-{
-    return CSS::StyleEngineFFI::style_engine_note_size_container_moved_in_stabilization_epoch(this, style_node.value());
 }
 
 // Refreshes every structure derived from committed layout results, shared by the partial and
@@ -892,7 +867,7 @@ RustFFI::DocumentPendingWork Document::pending_work()
 {
     return {
         .needs_scroll_container_resnap = m_needs_scroll_container_resnap,
-        .may_have_scroll_snap_areas = m_may_have_scroll_snap_areas,
+        .may_have_scroll_snap_areas = may_have_scroll_snap_areas(),
     };
 }
 
@@ -908,9 +883,6 @@ bool Document::take_layout_step(RustFFI::DocumentLayoutStep step)
         if (!HTML::main_thread_event_loop().running_rendering_task())
             Animations::RustFFI::animations_document_note_style_read(this);
         return false;
-    case RustFFI::DocumentLayoutStep::EnsureStyleEngineTracksTree:
-        ensure_style_engine_tracks_tree();
-        return false;
     case RustFFI::DocumentLayoutStep::PrepareElementsForStyleComputation:
         style_computer().prepare_elements_for_style_computation();
         return false;
@@ -923,8 +895,8 @@ bool Document::take_layout_step(RustFFI::DocumentLayoutStep step)
         if (CSS::web_css_request_wanted_pending_faces())
             m_requested_wanted_font_faces = true;
         return false;
-    case RustFFI::DocumentLayoutStep::TakeOwedImageOrFontFace:
-        return exchange(m_owed_image_provider_arrived_with_image, false) || exchange(m_requested_wanted_font_faces, false);
+    case RustFFI::DocumentLayoutStep::TakeRequestedFontFace:
+        return exchange(m_requested_wanted_font_faces, false);
     case RustFFI::DocumentLayoutStep::HandSvgRootNaturalSizeToContainer:
         hand_svg_root_natural_size_to_container(begun_read());
         return false;
@@ -942,13 +914,6 @@ void Document::flush_deferred_style_change_event()
 {
     if (may_have_deferred_style_change_event())
         CSS::StyleEngineFFI::rust_css_flush_deferred_style_change_event(this);
-}
-
-bool Document::needs_style_update_after_layout(Layout::BegunRead const& read)
-{
-    return has_size_containers_needing_evaluation_after_layout(read)
-        || needs_animated_style_update()
-        || style_computer().style_engine().has_pending_transaction(read);
 }
 
 void Document::clear_devtools_layout_inspection_data()
@@ -978,29 +943,6 @@ RustFFI::DocumentLayoutState Document::layout_state() const
         .reads_layout_as_it_flew = m_reads_layout_as_it_flew,
         .has_layout_node_arena = m_layout_node_arena != nullptr,
     };
-}
-
-void Document::set_quirks_mode(QuirksMode mode)
-{
-    if (m_quirks_mode == mode)
-        return;
-    m_quirks_mode = mode;
-    // NB: libweb_rust reads the mode as it folds the IDs and classes it tells the style engine of.
-    auto quirks_flag = RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE;
-    m_document_core.style_flags = static_cast<u8>(in_quirks_mode() ? (m_document_core.style_flags | quirks_flag) : (m_document_core.style_flags & ~quirks_flag));
-
-    // Quirks mode changes how id and class selectors match, so cached query results must not survive it.
-    bump_dom_tree_version();
-
-    // The data that new elements can adopt holds declarations of style attributes parsed in the old mode.
-    RustFFI::rust_dom_document_drop_shared_element_data(this);
-
-    // It also changes which case a rule cache buckets id and class selectors under, and brings a user
-    // agent stylesheet with it, so no scope's rule cache and no element's style survives it either.
-    if (auto* style_computer = style_computer_if_created())
-        CSS::StyleEngineFFI::style_engine_set_fold_id_and_class_name_case(style_computer->style_engine().host(), in_quirks_mode());
-    CSS::StyleEngineFFI::rust_css_invalidate_style_caches(this);
-    record_style_environment_change(StyleEnvironmentChange::Everything);
 }
 
 void Document::record_style_environment_change(StyleEnvironmentChange changes)
@@ -1789,33 +1731,12 @@ void Document::set_browsing_context(GC::Ptr<HTML::BrowsingContext> browsing_cont
     auto had_browsing_context = this->browsing_context() != nullptr;
     m_document_core.browsing_context = browsing_context;
     if (browsing_context) {
-        ensure_style_engine_tracks_tree();
+        CSS::StyleEngineFFI::rust_css_track_document_tree(this);
         // NB: A document without a browsing context is cookie-averse, so the version index that lets document.cookie
         //     skip asking for unchanged cookies is requested once it first has one.
         if (!had_browsing_context)
             ensure_cookie_version_index(url(), url());
     }
-}
-
-void Document::set_style_node_id(CSS::StyleNodeID style_node_id)
-{
-    m_core.style_node_id = style_node_id;
-    // The identity may have named a node that has since left, and the layout arena keys layout tree update marks by
-    // identity alone, so the document starts with none.
-    if (m_layout_node_arena && style_node_id != 0)
-        Layout::RustFFI::render_state_clear_layout_tree_update_marks(m_layout_node_arena->host(), style_node_id.value());
-}
-
-void Document::ensure_style_engine_tracks_tree()
-{
-    // A document without a browsing context never updates style, so its tree is not tracked until the style of an
-    // element in it is asked for.
-    if (style_engine_tracks_tree())
-        return;
-    m_document_core.style_engine_host = style_computer().style_engine().host();
-    CSS::record_document_tree_tracked(*this);
-    for (auto* child = first_child(); child; child = child->next_sibling())
-        CSS::StyleEngineFFI::style_engine_record_subtree_connecting(child);
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
@@ -2008,7 +1929,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
 
 bool Document::has_boxes_with_auto_content_visibility() const
 {
-    return m_has_paint_state && Layout::RustFFI::document_host_has_boxes_with_auto_content_visibility(m_layout_node_arena->host());
+    return has_paint_state() && Layout::RustFFI::document_host_has_boxes_with_auto_content_visibility(m_layout_node_arena->host());
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
@@ -2668,7 +2589,6 @@ extern "C" {
 Document* web_dom_document_entry_document();
 void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(Document*);
 void web_dom_document_set_was_initial_about_blank_opened(Document*);
-void web_dom_document_set_mode(Document&, QuirksMode);
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document*);
 }
 
@@ -2689,13 +2609,6 @@ void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_
 void web_dom_document_set_was_initial_about_blank_opened(Document* document)
 {
     HTML::relevant_window(*document).navigation()->set_was_initial_about_blank_opened();
-}
-
-// NB: Called by Rust/src/html/parser.rs, whose RustFfiHtmlQuirksMode has the values of QuirksMode.
-static_assert(to_underlying(QuirksMode::No) == 0 && to_underlying(QuirksMode::Limited) == 1 && to_underlying(QuirksMode::Yes) == 2);
-void web_dom_document_set_mode(Document& document, QuirksMode mode)
-{
-    document.set_quirks_mode(mode);
 }
 
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document* document)
@@ -2784,6 +2697,11 @@ void web_dom_document_viewport_and_page_facts(Node* node, ViewportAndPageFacts* 
     facts->viewport_y = viewport.y().raw_value();
     facts->viewport_width = viewport.width().raw_value();
     facts->viewport_height = viewport.height().raw_value();
+}
+
+double web_dom_document_device_pixels_per_css_pixel_for_style(Node* document)
+{
+    return as<Document>(*document).page().client().device_pixels_per_css_pixel_for_style();
 }
 
 bool web_dom_document_cancel_navigation_fetch(Node* document)

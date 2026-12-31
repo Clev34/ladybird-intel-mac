@@ -428,12 +428,6 @@ fn sampled_over(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: b
     })
 }
 
-/// Mint the identity of the document itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
-    mint_style_nodes(host, 1).only().raw()
-}
-
 /// The host publishes the nodes' facts under the same identities it sends the engine.
 /// A shadow root can take its identity alone before any of its descendants arrive.
 pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
@@ -505,13 +499,6 @@ pub extern "C" fn style_engine_css_transitions_may_observe_style_changes(host: &
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_style_may_follow_scrolling(host: &DocumentHost) -> bool {
     host.engine_memo().style_may_follow_scrolling.get()
-}
-
-/// Publishes what the host wrote of its elements since its last barrier, which the engine takes in order with the
-/// host's other writes.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_submit_staged_input(host: &DocumentHost) {
-    host.publish_element_writes();
 }
 
 /// The document host `host` names.
@@ -1157,6 +1144,25 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
         }
     }
     with_engine(read, host, |engine| engine.has_deferred_element_style_input(style_node))
+}
+
+/// Has the style engine record the dependents of the size containers that waited for a layout to commit their boxes, if
+/// any did.
+pub(crate) fn evaluate_size_containers_needing_evaluation_after_layout(
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
+) {
+    if !has_size_containers_needing_evaluation_after_layout(host, read) {
+        return;
+    }
+    // SAFETY: The document is live.
+    unsafe { super::arrivals::web_css_request_frame_for_first_recorded_input(document.cell(), true) };
+    // NB: The change reads the projection rows as the host wrote them.
+    host.publish_element_writes();
+    host.queue_change(ArenaChange::Style(
+        super::boundary::StyleChange::EvaluateSizeContainersNeedingEvaluationAfterLayout,
+    ));
 }
 
 /// Whether a size container waits for layout to be evaluated, which the host knows without asking where it wrote

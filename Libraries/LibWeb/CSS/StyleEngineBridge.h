@@ -33,18 +33,6 @@ namespace Web::CSS::StyleEngineFFI {
 using Layout::RustFFI::BegunRead;
 using Layout::RustFFI::DocumentHost;
 
-// The entries of the table in Rust/src/css/style/boundary.rs, which cbindgen cannot see: a macro expands to them. A
-// test there checks each declaration against its row.
-extern "C" {
-void style_engine_set_fold_id_and_class_name_case(DocumentHost const*, bool fold);
-void style_engine_mark_relation_only_style_node(DocumentHost const*, StyleNodeID node);
-void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
-void style_engine_flush(DocumentHost const*);
-void style_engine_note_size_container_needs_evaluation_after_layout(DocumentHost const*, StyleNodeID node);
-void style_engine_record_size_container_query_dependents(DocumentHost const*, StyleNodeID container);
-void style_engine_evaluate_size_containers_needing_evaluation_after_layout(DocumentHost const*);
-}
-
 }
 
 namespace Web::CSS {
@@ -61,37 +49,23 @@ class StyleComputer;
 //
 // Most input crosses in one flat batch per style flush. Neighbour-relation changes are published
 // immediately because the DOM mutation path already has the old relations in hand.
-class WEB_API StyleEngine {
+class StyleEngine {
     AK_MAKE_NONCOPYABLE(StyleEngine);
     AK_MAKE_NONMOVABLE(StyleEngine);
 
 public:
-    explicit StyleEngine(StyleComputer* = nullptr);
+    explicit StyleEngine(StyleComputer*);
     ~StyleEngine();
 
     void visit_edges(GC::Cell::Visitor&);
 
-    // The document's style node identities are minted here, without asking the engine, and the engine is told of each
-    // mint ahead of anything recorded about its node. Identity 0 is never minted; it means "no node".
-    StyleNodeID mint_style_node();
     Vector<StyleNodeID> take_elements_awaiting_preparation_for_style_computation();
 
-    // Interns one selector-mentioned name and returns its process-global atom, retained by this
-    // document.
-    //
-    // Utf16FlyString is already interned, so its one-word raw form is the identity: the document host answers a name
-    // it interned before with one hash lookup on that word. No string is copied, and neither side pays an ASCII or
-    // UTF-16 conversion for a fact a u32 comparison answers.
-    StyleAtomID intern_atom(Utf16FlyString const&);
     [[nodiscard]] bool has_starting_style_rules();
     [[nodiscard]] bool has_size_dependent_starting_style();
 
     // Requests a frame for the first input libweb_rust staged since the last barrier, unless an arrival does.
     void note_staged_first_input();
-    // Records every element whose style a size query or container-relative unit decided against the container.
-    void record_size_container_query_dependents(StyleNodeID container);
-    // Records the dependents of every container a style computation asked about before it had a box.
-    void evaluate_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read);
     [[nodiscard]] bool has_recorded_input() const;
     [[nodiscard]] bool has_pending_transaction(Layout::BegunRead const& read) const;
     [[nodiscard]] bool css_transitions_may_observe_style_changes() const { return StyleEngineFFI::style_engine_css_transitions_may_observe_style_changes(host()); }
