@@ -78,12 +78,21 @@ jobs:
       - name: Install build tools
         run: |
           brew unlink openssl@3 || true
-          for formula in autoconf autoconf-archive automake ccache libtool make nasm ninja pkg-config; do
+          for formula in autoconf autoconf-archive automake libtool make nasm ninja pkg-config; do
             brew list "${formula}" >/dev/null 2>&1 || brew install "${formula}"
           done
           echo "$(brew --prefix make)/libexec/gnubin" >> "${GITHUB_PATH}"
           python3 Meta/Utils/python_environment.py --print-bin >> "${GITHUB_PATH}"
           rustup toolchain install
+
+      # Homebrew has no Intel build of ccache, and compiling it pulls in CMake from source.
+      - name: Install ccache
+        run: |
+          name=ccache-4.14.4-darwin
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${name}.tar.gz" "https://github.com/ccache/ccache/releases/download/v4.14.4/${name}.tar.gz"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ${RUNNER_TEMP}/${name}.tar.gz" | shasum -a 256 -c -
+          tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/${name}" >> "${GITHUB_PATH}"
 
       - name: Restore dependency cache
         uses: actions/cache/restore@v6.1.0
