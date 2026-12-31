@@ -28,10 +28,6 @@ u32 video_height(HTMLVideoElement const&);
 
 Optional<Gfx::Size<u32>> natural_video_media_size(HTMLVideoElement const&);
 
-void request_picture_in_picture(HTMLVideoElement&, GC::Ref<WebIDL::Promise>);
-// Whether requestPictureInPicture() would enter Picture-in-Picture if it were given a user activation.
-bool can_enter_picture_in_picture(HTMLVideoElement const&);
-
 GC::Ptr<PictureInPicture::PictureInPictureWindow> picture_in_picture_window(HTMLVideoElement const&);
 void set_picture_in_picture_window(HTMLVideoElement&, PictureInPicture::PictureInPictureWindow&);
 
@@ -40,7 +36,5 @@ bool take_pending_picture_in_picture_promise(HTMLVideoElement&, WebIDL::Promise&
 
 // Has no element show the frames of the video in place of its own anymore, such as in a Picture-in-Picture window.
 void clear_visual_clones(HTMLVideoElement&);
-
-void run_the_video_frame_request_callbacks(HTMLVideoElement&, double now);
 
 }

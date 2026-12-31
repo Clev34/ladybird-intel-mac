@@ -112,7 +112,6 @@ set(SOURCES
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
     HTML/EventSource.cpp
-    HTML/Favicon.cpp
     HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/GlobalScopeBindingsExports.cpp
@@ -123,7 +122,6 @@ set(SOURCES
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
-    HTML/HTMLLinkElement.cpp
     HTML/HTMLMediaElement.cpp
     HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
@@ -221,7 +219,6 @@ set(SOURCES
     MediaCapture/TrackMedia.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
-    MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
     MixedContent/SettingsObject.cpp
     NotificationsAPI/Notification.cpp

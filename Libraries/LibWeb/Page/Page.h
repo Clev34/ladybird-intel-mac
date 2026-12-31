@@ -144,7 +144,6 @@ enum class ScreenshotResult : u8;
 
 namespace MediaSession {
 
-class ActiveMediaSessionTracker;
 struct MediaSessionState;
 
 }
@@ -433,15 +432,8 @@ public:
     // NB: The top-level traversable's, which the UI process tells every page representing it.
     void set_emulated_position_data(Geolocation::GeolocationPositionResult const*);
 
-    void register_media_element(UniqueNodeID media_id);
-    void unregister_media_element(UniqueNodeID media_id);
-    void for_each_media_element(Function<void(HTML::HTMLMediaElement&)> const&);
-    MediaSession::ActiveMediaSessionTracker& active_media_session_tracker() { return *m_active_media_session_tracker; }
     void handle_media_session_action(Bindings::MediaSessionAction, Optional<double> seek_offset = {}, Optional<double> seek_time = {}, Optional<bool> fast_seek = {});
-    bool has_media_element_playing_audio(DOM::Document const&) const;
-    Vector<GC::Root<HTML::HTMLVideoElement>> video_elements_of(DOM::Document const&);
 
-    void sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Document>> laid_out_documents);
     void restore_all_media_element_video_sinks();
     void detach_all_media_element_video_sinks_after_compositor_lost();
 
@@ -500,15 +492,8 @@ public:
     void copy_context_menu_image();
 
     using MediaContextMenu = Web::MediaContextMenu;
-    void did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint, ByteString const& target, unsigned modifiers, MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>, HTML::ResourceRequestSettings const&, String extension_options);
-    void toggle_media_play_state();
-    void toggle_media_mute_state();
-    void toggle_media_loop_state();
-    void toggle_media_statistics_state();
-    void toggle_media_fullscreen_state();
-    void toggle_media_picture_in_picture_state();
-    void toggle_media_controls_state();
-    void set_media_playback_rate(double);
+    void run_media_context_menu_action(MediaContextMenuAction);
+    void set_media_context_menu_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
 
     Optional<Utf16String> const& user_style() const { return m_user_style_sheet_source; }
@@ -585,8 +570,6 @@ private:
     virtual void finalize() override;
 
     void update_focused_navigable(GC::Ptr<HTML::Navigable>);
-
-    GC::Ptr<HTML::HTMLMediaElement> media_context_menu_element();
 
     template<typename Callback>
     void for_each_canvas_element(Callback&& callback);
@@ -694,11 +677,8 @@ private:
 
     bool m_spell_checking_available { false };
     bool m_writing_suggestions_available { false };
-    Vector<UniqueNodeID> m_media_elements;
-    NonnullOwnPtr<MediaSession::ActiveMediaSessionTracker> m_active_media_session_tracker;
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
-    Optional<UniqueNodeID> m_media_context_menu_element_id;
     Optional<UniqueNodeID> m_image_context_menu_element_id;
 
     Optional<ContextMenuRequest> m_context_menu_request;

@@ -54,7 +54,7 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
-#include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
+#include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
@@ -100,7 +100,6 @@ Page::Page(GC::Ref<PageClient> client)
     , m_history_executor(GC::Heap::the().allocate<HTML::HistoryExecutor>(*this))
     , m_picture_in_picture_controller(GC::Heap::the().allocate<PictureInPicture::PictureInPictureController>(*this))
     , m_hover_link(DOM::RustFFI::rust_page_hover_link_create())
-    , m_active_media_session_tracker(make<MediaSession::ActiveMediaSessionTracker>(*this))
 {
 }
 
@@ -191,7 +190,6 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_client);
     visitor.visit(m_state);
     visitor.visit(m_find_in_page_session);
-    m_active_media_session_tracker->visit_edges(visitor);
     visitor.visit(m_on_pending_dialog_closed);
     visitor.visit(m_offscreen_canvases_pending_placeholder_commit);
 
@@ -1614,61 +1612,16 @@ void Page::set_emulated_position_data(Geolocation::GeolocationPositionResult con
 // https://w3c.github.io/mediasession/#handle-media-session-action
 void Page::handle_media_session_action(Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek)
 {
-    auto document = m_active_media_session_tracker->active_document();
-    if (!document)
-        return;
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*this, action, seek_offset, seek_time, fast_seek), [](auto& page, auto action, auto seek_offset, auto seek_time, auto fast_seek) {
-        page.active_media_session_tracker().handle_action(action, seek_offset, seek_time, fast_seek);
-    }));
-}
-
-void Page::register_media_element(UniqueNodeID media_id)
-{
-    m_media_elements.append(media_id);
-}
-
-void Page::unregister_media_element(UniqueNodeID media_id)
-{
-    m_media_elements.remove_all_matching([&](auto candidate_id) {
-        return candidate_id == media_id;
-    });
-    m_active_media_session_tracker->media_element_unregistered(media_id);
-}
-
-void Page::for_each_media_element(Function<void(HTML::HTMLMediaElement&)> const& callback)
-{
-    for (auto media_id : m_media_elements) {
-        if (auto* node = DOM::Node::from_unique_id(media_id))
-            callback(as<HTML::HTMLMediaElement>(*node));
-    }
-}
-
-Vector<GC::Root<HTML::HTMLVideoElement>> Page::video_elements_of(DOM::Document const& document)
-{
-    Vector<GC::Root<HTML::HTMLVideoElement>> video_elements;
-    for_each_media_element([&](auto& media_element) {
-        if (auto* video_element = as_if<HTML::HTMLVideoElement>(media_element); video_element && &video_element->document() == &document)
-            video_elements.append(*video_element);
-    });
-    return video_elements;
-}
-
-bool Page::has_media_element_playing_audio(DOM::Document const& document) const
-{
-    for (auto media_id : m_media_elements) {
-        auto* node = DOM::Node::from_unique_id(media_id);
-        if (node && &node->document() == &document && HTML::is_media_playing_audio(as<HTML::HTMLMediaElement>(*node)))
-            return true;
-    }
-    return false;
-}
-
-void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Document>> laid_out_documents)
-{
-    for_each_media_element([&](auto& media_element) {
-        auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &media_element.document(); });
-        DOM::RustFFI::rust_html_media_sync_video_sink_ticking(&media_element, document_was_laid_out);
-    });
+    MediaSession::ActionDetails details {
+        .action = action,
+        .has_seek_offset = seek_offset.has_value(),
+        .has_seek_time = seek_time.has_value(),
+        .has_fast_seek = fast_seek.has_value(),
+        .fast_seek = fast_seek.value_or(false),
+        .seek_offset = seek_offset.value_or(0),
+        .seek_time = seek_time.value_or(0),
+    };
+    MediaSession::web_page_handle_media_session_action(m_state, details);
 }
 
 void Page::begin_screenshot(Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> on_frame)
@@ -1737,16 +1690,12 @@ void Page::did_finish_reconnecting_compositor()
 
 void Page::restore_all_media_element_video_sinks()
 {
-    for_each_media_element([&](auto& media_element) {
-        DOM::RustFFI::rust_html_media_register_video_sink(&media_element);
-    });
+    web_page_register_video_sinks(m_state);
 }
 
 void Page::detach_all_media_element_video_sinks_after_compositor_lost()
 {
-    for_each_media_element([&](auto& media_element) {
-        DOM::RustFFI::rust_html_media_unregister_video_sink(&media_element);
-    });
+    web_page_unregister_video_sinks(m_state);
 }
 
 void Page::register_canvas_element(UniqueNodeID canvas_id)
@@ -1844,112 +1793,14 @@ void Page::copy_context_menu_image()
     client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
 }
 
-void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation, HTML::ResourceRequestSettings const& request_settings, String extension_options)
+void Page::run_media_context_menu_action(MediaContextMenuAction action)
 {
-    m_media_context_menu_element_id = media_id;
-    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation), request_settings, move(extension_options));
+    web_page_run_media_context_menu_action(state(), action);
 }
 
-void Page::toggle_media_play_state()
+void Page::set_media_context_menu_playback_rate(double playback_rate)
 {
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    if (HTML::is_media_potentially_playing(*media_element))
-        HTML::pause_media(*media_element);
-    else
-        HTML::play_media_from_user_interaction(*media_element);
-}
-
-void Page::toggle_media_mute_state()
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    // AD-HOC: An execution context is required for Promise creation hooks.
-    HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-
-    HTML::set_media_muted(*media_element, !HTML::is_media_muted(*media_element));
-}
-
-void Page::toggle_media_loop_state()
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    // AD-HOC: An execution context is required for Promise creation hooks.
-    HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-
-    if (media_element->has_attribute(HTML::AttributeNames::loop))
-        media_element->remove_attribute(HTML::AttributeNames::loop);
-    else
-        media_element->set_attribute_value(HTML::AttributeNames::loop, Utf16String {});
-}
-
-void Page::toggle_media_statistics_state()
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element || !is<HTML::HTMLVideoElement>(*media_element))
-        return;
-
-    DOM::RustFFI::rust_html_media_set_showing_statistics(media_element.ptr(), !HTML::is_media_showing_statistics(*media_element));
-}
-
-void Page::set_media_playback_rate(double playback_rate)
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    HTML::set_media_playback_rate_from_user(*media_element, playback_rate);
-}
-
-void Page::toggle_media_fullscreen_state()
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-    DOM::RustFFI::rust_dom_toggle_fullscreen(media_element.ptr());
-}
-
-void Page::toggle_media_picture_in_picture_state()
-{
-    auto* video_element = as_if<HTML::HTMLVideoElement>(media_context_menu_element().ptr());
-    if (!video_element)
-        return;
-
-    auto& document = video_element->document();
-    if (video_element->is_picture_in_picture_element()) {
-        picture_in_picture_controller().enqueue_exit(document, nullptr);
-        return;
-    }
-
-    // AD-HOC: An execution context is required for Promise creation hooks.
-    HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object() };
-
-    // The request is the page's own, so a page that has changed since the menu opened can still reject it.
-    auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
-    WebIDL::mark_promise_as_handled(promise);
-    HTML::request_picture_in_picture(*video_element, promise);
-}
-
-void Page::toggle_media_controls_state()
-{
-    auto media_element = media_context_menu_element();
-    if (!media_element)
-        return;
-
-    HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-
-    if (media_element->has_attribute(HTML::AttributeNames::controls))
-        media_element->remove_attribute(HTML::AttributeNames::controls);
-    else
-        media_element->set_attribute_value(HTML::AttributeNames::controls, Utf16String {});
+    web_page_set_media_context_menu_playback_rate(state(), playback_rate);
 }
 
 // The browser's controls over a Picture-in-Picture window keep the controls of the player that its page shows up while
@@ -1966,21 +1817,6 @@ void Page::set_picture_in_picture_window_controls_in_use(bool in_use)
         DOM::RustFFI::rust_html_media_set_picture_in_picture_window_controls_in_use(&media_element, in_use);
         return TraversalDecision::Continue;
     });
-}
-
-GC::Ptr<HTML::HTMLMediaElement> Page::media_context_menu_element()
-{
-    if (!m_media_context_menu_element_id.has_value())
-        return nullptr;
-
-    auto* dom_node = DOM::Node::from_unique_id(*m_media_context_menu_element_id);
-    if (dom_node == nullptr)
-        return nullptr;
-
-    if (!is<HTML::HTMLMediaElement>(dom_node))
-        return nullptr;
-
-    return static_cast<HTML::HTMLMediaElement*>(dom_node);
 }
 
 void Page::set_user_style(Utf16String source)
@@ -2028,7 +1864,7 @@ void Page::invalidate_style_for_preference_change()
     auto changes = DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures;
     auto invalidate_document = [changes](DOM::Document& document) {
         document.record_style_environment_change(changes);
-        document.update_favicon(HTML::FaviconChangeCause::MediaQuery);
+        web_html_update_favicon_for_media_queries(document);
     };
 
     // Each page invalidates the documents it hosts.
@@ -2300,6 +2136,9 @@ double web_page_client_device_pixels_per_css_pixel(PageClient const&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
 void web_page_client_page_did_report_worker_exception(PageClient&, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
+u8 web_page_preferred_color_scheme(Page const&);
+bool web_page_client_is_headless(PageClient const&);
+void web_page_client_page_did_change_favicon(PageClient&, DOM::Document const&, URL::FFI::RustUrl const*, Gfx::DecodedImageFrame const*, HTML::FaviconChangeCause);
 void web_page_client_page_did_close_shared_worker(PageClient&);
 void web_page_client_page_did_consume_user_activation(PageClient&, HTML::UserActivationConsumption);
 void web_page_client_page_did_notify_about_user_activation(PageClient&, DOM::Document const&);
@@ -2430,6 +2269,27 @@ bool web_page_client_wait_for_display_tick(PageClient& page_client)
 void web_page_client_page_did_report_worker_exception(PageClient& page_client, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno)
 {
     page_client.page_did_report_worker_exception(Utf16String::from_raw(message), Utf16String::from_raw(filename), lineno, colno);
+}
+
+u8 web_page_preferred_color_scheme(Page const& page)
+{
+    return to_underlying(page.preferred_color_scheme());
+}
+
+bool web_page_client_is_headless(PageClient const& page_client)
+{
+    return page_client.is_headless();
+}
+
+void web_page_client_page_did_change_favicon(PageClient& page_client, DOM::Document const& document, URL::FFI::RustUrl const* rust_url, Gfx::DecodedImageFrame const* frame, HTML::FaviconChangeCause cause)
+{
+    if (!frame) {
+        page_client.page_did_change_favicon(document.id(), {}, {}, cause);
+        return;
+    }
+    URL::URL url;
+    url.set_from_rust(*rust_url);
+    page_client.page_did_change_favicon(document.id(), url, *frame->bitmap_sharing_pixels(), cause);
 }
 
 void web_page_client_page_did_close_shared_worker(PageClient& page_client)

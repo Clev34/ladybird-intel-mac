@@ -60,7 +60,6 @@
 #include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
-#include <LibWebCommon/HTML/FaviconChangeCause.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/RegistrableDomainSuffix.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
@@ -608,23 +607,17 @@ public:
     bool has_reported_first_paint() const;
     bool has_reported_first_contentful_paint() const;
 
-    // Whether a media element of this document is producing audible output (see update_audio_play_state() in HTML/HTMLMediaElement.cpp).
-    bool is_playing_audio() const;
-    void media_element_audio_play_state_changed();
-
     // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
     void update_the_visibility_state(HTML::VisibilityState);
 
     void run_the_scroll_steps(double frame_timestamp);
 
     u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
-    void run_the_video_frame_request_callbacks(double now);
 
     // Has the next rendering update of the document take frame `generation` of the animation of `marquee`.
     void schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation);
     void cancel_marquee_frame(Element const& marquee);
     void run_marquee_frames(double now);
-    void release_video_frames_held_for_callbacks();
 
     void evaluate_media_queries_and_report_changes();
     bool needs_media_query_list_evaluation() const { return m_document_core.needs_media_query_list_evaluation; }
@@ -677,11 +670,6 @@ public:
     [[nodiscard]] Layout::NodeArena& layout_node_arena();
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
     [[nodiscard]] Layout::NodeArena const* layout_node_arena_if_created() const { return m_layout_node_arena; }
-
-    GC::Ptr<Node> active_favicon() const { return m_active_favicon; }
-    bool has_active_favicon() const { return !!m_active_favicon; }
-    void update_favicon(HTML::FaviconChangeCause);
-    void set_fallback_svg_favicon(GC::Ptr<HTML::Favicon>);
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank); }
@@ -962,8 +950,8 @@ public:
     [[nodiscard]] bool is_render_blocked() const;
 
     // AD-HOC: Whether a rendering update has rendered this document.
-    [[nodiscard]] bool has_been_rendered() const { return m_has_been_rendered; }
-    void set_has_been_rendered() { m_has_been_rendered = true; }
+    [[nodiscard]] bool has_been_rendered() const { return m_document_core.has_been_rendered; }
+    void set_has_been_rendered() { m_document_core.has_been_rendered = true; }
 
     // NB: libweb_rust keeps the fullscreen state of documents and elements, see Rust/src/dom/fullscreen.rs.
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
@@ -1127,8 +1115,6 @@ private:
 
     GC::Ref<Page> m_page;
     GC::Ptr<CSS::StyleComputer> m_style_computer;
-    GC::Ptr<Node> m_active_favicon;
-    GC::Ptr<HTML::Favicon> m_fallback_svg_favicon;
 
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 
@@ -1275,8 +1261,6 @@ private:
     Core::SharedVersion m_cookie_version { Core::INVALID_SHARED_VERSION };
     Optional<Core::SharedVersionIndex> m_cookie_version_index;
     Utf16String m_cookie;
-
-    bool m_has_been_rendered { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
     bool m_rendering_suppression_for_view_transitions { false };

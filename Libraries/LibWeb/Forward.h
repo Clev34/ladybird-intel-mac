@@ -394,7 +394,6 @@ class DedicatedWorkerThreadLink;
 class DocumentState;
 class DOMStringList;
 class EventLoop;
-class Favicon;
 class FormAssociatedTextControlElement;
 class History;
 class HistoryExecutor;
@@ -550,13 +549,6 @@ class MathMLAnchorElement;
 class MathMLElement;
 class MathMLMiElement;
 class MathMLMspaceElement;
-
-}
-
-namespace Web::MediaSession {
-
-class MediaMetadata;
-class MediaSession;
 
 }
 

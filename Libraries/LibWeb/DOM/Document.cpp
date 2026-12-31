@@ -79,7 +79,6 @@
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/Favicon.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
@@ -135,7 +134,7 @@
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
-#include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
+#include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
 #include <LibWeb/Page/EventHandler.h>
@@ -195,7 +194,6 @@ bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 
 // Defined in Bindings/Rust/src/html/timers.rs.
 void web_html_window_timers_document_visibility_state_changed(HTML::Window&);
-void web_html_window_timers_document_audio_play_state_changed(HTML::Window&);
 
 // Defined in Bindings/Rust/src/web_rtc/agent.rs.
 void web_rust_rtc_close_peer_connections(HTML::EnvironmentSettingsObject&);
@@ -621,8 +619,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
         visitor.visit(flexbox_highlight.node);
     for (auto const& grid_highlight : m_grid_highlights)
         visitor.visit(grid_highlight.node);
-    visitor.visit(m_active_favicon);
-    visitor.visit(m_fallback_svg_favicon);
     visitor.visit(m_accessibility_focus_target);
     visitor.visit(m_associated_inert_template_document);
     visitor.visit(m_style_computer);
@@ -1935,7 +1931,7 @@ void Document::report_finished_loading()
         navigable->restore_pending_persisted_state_for_completed_document(*this);
     if (navigable && navigable->is_traversable()) {
         if (!is_decoded_svg()) {
-            HTML::load_fallback_favicon_if_needed(*this);
+            web_html_load_fallback_favicon_if_needed(*this);
             navigable->page().client().page_did_finish_loading(navigable->id(), id());
         }
     } else {
@@ -2061,19 +2057,6 @@ bool Document::has_reported_first_contentful_paint() const
     return web_rust_paint_timing_has_reported_paint(*this, true);
 }
 
-bool Document::is_playing_audio() const
-{
-    return page().has_media_element_playing_audio(*this);
-}
-
-// A hidden document playing audio keeps its timers on their own deadlines (see Bindings/Rust/src/html/timers.rs), so
-// the Window has to hear when that starts or stops.
-void Document::media_element_audio_play_state_changed()
-{
-    if (auto window = this->window(); window && &window->associated_document() == this)
-        web_html_window_timers_document_audio_play_state_changed(*window);
-}
-
 // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
 void Document::update_the_visibility_state(HTML::VisibilityState visibility_state)
 {
@@ -2106,18 +2089,6 @@ void Document::run_marquee_frames(double now)
 }
 
 // https://drafts.csswg.org/cssom-view-1/#document-run-the-scroll-steps
-void Document::run_the_video_frame_request_callbacks(double now)
-{
-    for (auto& video_element : page().video_elements_of(*this))
-        HTML::run_the_video_frame_request_callbacks(*video_element, now);
-}
-
-void Document::release_video_frames_held_for_callbacks()
-{
-    for (auto& video_element : page().video_elements_of(*this))
-        RustFFI::rust_html_media_release_video_frame_held_for_callbacks(video_element.ptr());
-}
-
 void Document::run_the_scroll_steps(double frame_timestamp)
 {
     // AD-HOC: Process auto-scroll ticks before dispatching scroll events. This is tied to the rendering update to
@@ -2164,7 +2135,7 @@ void Document::evaluate_media_queries_and_report_changes()
 
     if (evaluate_media_query_lists) {
         m_steady_viewport_for_media_query_lists = every_viewport;
-        update_favicon(HTML::FaviconChangeCause::MediaQuery);
+        web_html_update_favicon_for_media_queries(*this);
 
         web_media_query_lists_evaluate_and_report_changes(this);
 
@@ -2287,64 +2258,6 @@ void Document::set_page_showing(bool page_showing)
         return document_observer.document_page_showing_observer();
     },
         page_showing);
-}
-
-static GC::Ptr<HTML::HTMLLinkElement> select_favicon(Document& document)
-{
-    // https://html.spec.whatwg.org/multipage/links.html#rel-icon
-    // NOTE: firefox also load favicons outside the head tag, which is against spec (see table 4.6.7)
-    auto* head = document.head();
-    if (!head)
-        return nullptr;
-
-    // If multiple icons are provided, the user agent must select the most appropriate icon according to the type,
-    // media, and sizes attributes. If there are multiple equally appropriate icons, user agents must use the last one
-    // declared in tree order at the time that the user agent collected the list of icons.
-    GC::Ptr<HTML::HTMLLinkElement> selected;
-    head->for_each_in_subtree_of_type<HTML::HTMLLinkElement>([&](auto& link) {
-        auto favicon = HTML::Favicon::of_link_element(link);
-        if (!favicon)
-            return TraversalDecision::Continue;
-        if (!RustFFI::rust_html_link_element_media_matches(&link))
-            return TraversalDecision::Continue;
-        if (!selected || favicon->bitmap().size().area() >= HTML::Favicon::of_link_element(*selected)->bitmap().size().area())
-            selected = link;
-        return TraversalDecision::Continue;
-    });
-    return selected;
-}
-
-void Document::set_fallback_svg_favicon(GC::Ptr<HTML::Favicon> favicon)
-{
-    m_fallback_svg_favicon = favicon;
-}
-
-void Document::update_favicon(HTML::FaviconChangeCause cause)
-{
-    auto navigable = this->navigable();
-    if (!navigable || !navigable->is_traversable())
-        return;
-
-    auto link = select_favicon(*this);
-    bool changed = link.ptr() != m_active_favicon.ptr();
-    m_active_favicon = link;
-    if (link) {
-        auto& favicon = *HTML::Favicon::of_link_element(*link);
-        if (!favicon.update_svg_for_color_scheme(page().preferred_color_scheme()) && !changed && cause == HTML::FaviconChangeCause::MediaQuery)
-            return;
-        navigable->page().client().page_did_change_favicon(id(), favicon.url(), favicon.bitmap(), cause);
-        return;
-    }
-
-    if (!m_fallback_svg_favicon) {
-        if (changed)
-            navigable->page().client().page_did_change_favicon(id(), {}, {}, cause);
-        return;
-    }
-    if (m_fallback_svg_favicon->update_svg_for_color_scheme(page().preferred_color_scheme()))
-        changed = true;
-    if (changed)
-        navigable->page().client().page_did_change_favicon(id(), m_fallback_svg_favicon->url(), m_fallback_svg_favicon->bitmap(), cause);
 }
 
 void Document::set_window(HTML::Window& window)
@@ -2517,7 +2430,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         WebExtensions::document_is_going_away(*this);
         WebExtensions::document_stopped_being_active(*this);
 
-        page().active_media_session_tracker().document_became_inactive(*this);
+        MediaSession::web_media_session_document_became_inactive(*this);
         page().client().page_did_cancel_web_authentication_requests_of_document(id());
         return;
     case StopActivity:
@@ -2828,7 +2741,7 @@ bool Document::is_allowed_to_use_feature(PolicyControlledFeature feature) const
 
 void Document::did_stop_being_active_document_in_navigable()
 {
-    page().active_media_session_tracker().document_became_inactive(*this);
+    MediaSession::web_media_session_document_became_inactive(*this);
 
     stop_compositor_animation_timers();
     tear_down_layout_tree();
