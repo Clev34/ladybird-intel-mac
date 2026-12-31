@@ -34,7 +34,8 @@ jobs:
             echo "::error::The SYNC_TOKEN secret is missing."
             exit 1
           fi
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=master
+          result=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=master --jq .message)
+          echo "Sync: ${result}" | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Decide whether to build
         id: head
@@ -182,11 +183,11 @@ jobs:
         run: |
           notes="Unofficial Intel Mac build of ${SHA}. Needs macOS 14.4 or newer."
           if ! gh release view intel-nightly >/dev/null 2>&1; then
-            gh release create intel-nightly --title "Intel Mac Nightly" --prerelease --notes "Building"
+            gh release create intel-nightly --title "Intel Mac Nightly" --latest --notes "Building"
           fi
           old=$(gh release view intel-nightly --json assets --jq '.assets[].name')
           gh release upload intel-nightly "${DMG}" --clobber
           for asset in ${old}; do
             if [[ "${asset}" != "${DMG}" ]]; then gh release delete-asset intel-nightly "${asset}" --yes; fi
           done
-          gh release edit intel-nightly --notes "${notes}"
+          gh release edit intel-nightly --prerelease=false --latest --notes "${notes}"
