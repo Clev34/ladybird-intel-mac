@@ -1,0 +1,183 @@
+name: Intel Mac Nightly
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+      timezone: 'America/Chicago'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if this commit already has a DMG'
+        type: boolean
+        default: false
+
+concurrency:
+  group: intel-mac-nightly
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync with upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+      build: ${{ steps.head.outputs.build }}
+    steps:
+      # The default GITHUB_TOKEN cannot push upstream changes to workflow files, so this needs a personal token.
+      - name: Merge upstream master into the fork
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::The SYNC_TOKEN secret is missing."
+            exit 1
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=master
+
+      - name: Decide whether to build
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/master" --jq .sha)
+          built=$(gh release view intel-nightly --repo "${GITHUB_REPOSITORY}" --json body --jq .body 2>/dev/null || true)
+          build=true
+          if [[ "${FORCE}" != "true" && "${built}" == *"${sha}"* ]]; then
+            build=false
+            echo "Nothing new since the last DMG." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "build=${build}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build x86_64 DMG
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_COMPILERCHECK: '%compiler% -v'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: |
+          brew unlink openssl@3 || true
+          for formula in autoconf autoconf-archive automake ccache libtool make nasm ninja pkg-config; do
+            brew list "${formula}" >/dev/null 2>&1 || brew install "${formula}"
+          done
+          echo "$(brew --prefix make)/libexec/gnubin" >> "${GITHUB_PATH}"
+          python3 Meta/Utils/python_environment.py --print-bin >> "${GITHUB_PATH}"
+          rustup toolchain install
+
+      - name: Restore dependency cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: intel-vcpkg-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: intel-vcpkg-
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: intel-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: intel-ccache-
+
+      - name: Bootstrap vcpkg
+        run: ./Meta/ladybird.py vcpkg --preset Distribution
+
+      # The step limit is shorter than the job limit, so that a slow first run still saves its caches.
+      - name: Configure and build
+        timeout-minutes: 310
+        run: |
+          export CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)"
+          cmake --preset Distribution -B Build \
+            -DCMAKE_C_COMPILER="${CC}" \
+            -DCMAKE_CXX_COMPILER="${CXX}" \
+            -DPython3_EXECUTABLE="$(command -v python3)" \
+            -DLADYBIRD_ENABLE_LTO=OFF \
+            -DLADYBIRD_GENERATE_SYMBOL_FILES=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build Build
+
+      - name: Save dependency cache
+        if: always()
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: intel-vcpkg-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: intel-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Install the app bundle
+        run: cmake --install Build --strip --component ladybird_Runtime --prefix "${PWD}/Install"
+
+      # Stripping can invalidate the signatures made during the build, so sign again, from the inside out.
+      - name: Sign and check the app
+        run: |
+          app=Install/bundle/Ladybird.app
+          sign() { codesign --force --sign - --preserve-metadata=entitlements,flags "$1"; }
+          find "${app}/Contents" -type f \( -name '*.dylib' -o -path '*/MacOS/*' \) ! -path '*/MacOS/ladybird' -print0 |
+            while IFS= read -r -d '' file; do sign "${file}"; done
+          sign "${app}"
+          codesign --verify --deep --strict --verbose=2 "${app}"
+          lipo -archs "${app}/Contents/MacOS/ladybird" | grep -qx x86_64
+
+      - name: Create the DMG
+        id: dmg
+        env:
+          SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          mkdir dmg-root
+          ditto Install/bundle/Ladybird.app dmg-root/Ladybird.app
+          ln -s /Applications dmg-root/Applications
+          name="Ladybird-intel-$(date -u +%Y%m%d)-${SHA:0:10}.dmg"
+          hdiutil create -volname Ladybird -srcfolder dmg-root -fs HFS+ -format UDZO -ov "${name}"
+          echo "name=${name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ steps.dmg.outputs.name }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to the intel-nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          DMG: ${{ steps.dmg.outputs.name }}
+        run: |
+          notes="Unofficial Intel Mac build of ${SHA}. Needs macOS 14.4 or newer."
+          if ! gh release view intel-nightly >/dev/null 2>&1; then
+            gh release create intel-nightly --title "Intel Mac Nightly" --prerelease --notes "Building"
+          fi
+          old=$(gh release view intel-nightly --json assets --jq '.assets[].name')
+          gh release upload intel-nightly "${DMG}" --clobber
+          for asset in ${old}; do
+            if [[ "${asset}" != "${DMG}" ]]; then gh release delete-asset intel-nightly "${asset}" --yes; fi
+          done
+          gh release edit intel-nightly --notes "${notes}"
