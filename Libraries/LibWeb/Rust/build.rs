@@ -93,9 +93,6 @@ fn expose_compositing_types_as_cpp_types(config: &mut cbindgen::Config) {
         "NodeSlotId",
         "FfiVisualContextTreeInputs",
         "FfiVisualAnimationTargetKind",
-        "FfiEasingDescriptor",
-        "FfiEasingKind",
-        "FfiLinearEasingPoint",
     ] {
         config.export.exclude.push(name.to_string());
         config
@@ -652,7 +649,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DecodedImageDataFacts".to_string(),
         "VectorSizing".to_string(),
         "VectorImagePaint".to_string(),
-        "DocumentStateChange".to_string(),
         "AnimatedImageFactsForTesting".to_string(),
     ];
     for (rust_name, cpp_name) in [
@@ -698,8 +694,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("OngoingNavigationField", "void const*"),
         ("PendingNavigationsField", "void const*"),
         ("LoadEventDelayerField", "void const*"),
+        ("SharedElementDataField", "void const*"),
         ("ForeignCellMember", "GC::Member<GC::ForeignCell>"),
-        ("SelectionMember", "GC::Member<Web::Selection::Selection>"),
         ("DomStringListMember", "GC::Member<Web::HTML::DOMStringList>"),
         (
             "PerformanceNavigationTimingMember",
@@ -713,12 +709,10 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
         ("InterfaceCellMember", "GC::Member<Web::Bindings::RustInterfaceCell>"),
-        ("CssStylePropertiesMember", "GC::Member<Web::CSS::CSSStyleProperties>"),
         (
             "MediaSourceMember",
             "GC::Member<Web::MediaSourceExtensions::MediaSource>",
         ),
-        ("DocumentObserverMember", "GC::Member<Web::DOM::DocumentObserver>"),
         ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("NavigableRef", "GC::Ref<Web::HTML::Navigable>"),
         ("RawNavigableRef", "Web::HTML::Navigable*"),
@@ -742,6 +736,9 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("RareDataField", "void*"),
         // NB: C++ only checks whether the field is null.
         ("EndStateField", "void const*"),
+        // NB: Only Rust reads the fields.
+        ("ElementAnimationsField", "void*"),
+        ("DocumentAnimationsField", "void*"),
         ("HoverLinksField", "void const*"),
         ("WeakNavigableMember", "GC::WeakImpl const*"),
         // NB: Only Rust reads the field.
@@ -819,7 +816,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("StyleRuleCache", "Web::CSS::StyleEngineFFI::StyleRuleCache"),
         // NB: The state of a media element that only Rust reads.
         ("MediaElementStateField", "void*"),
-        ("UniqueTaskSource", "Web::HTML::UniqueTaskSource const*"),
+        ("UniqueTaskSource", "int"),
         // NB: The style sheets of a document or shadow root, which only Rust reads.
         ("StyleScopeField", "void*"),
         // NB: What a document keeps for its style, which only Rust reads.
@@ -841,7 +838,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     expose_css_pixel_types_as_web_types(&mut dom_config);
     declare_style_record_groups_of_computed_values_header(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::Compositor { class CompositorConnection; }\nnamespace Web::DOM { class AbstractRange; class Document; class DocumentObserver; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class CrossOriginPropertyDescriptorMap; class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class Navigable; class RemoteWindow; class SessionHistoryEntry; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; struct UniqueTaskSource; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct ParsedStyleSheet; }\nnamespace Web::CSS { class CSSStyleProperties; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::Compositor { class CompositorConnection; }\nnamespace Web::DOM { class AbstractRange; class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class CrossOriginPropertyDescriptorMap; class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class Navigable; class RemoteWindow; class SessionHistoryEntry; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct ParsedStyleSheet; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -867,6 +864,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/inline_style.rs"),
             manifest_dir.join("src/dom/blocking_wheel_handlers.rs"),
             manifest_dir.join("src/dom/character_data.rs"),
+            manifest_dir.join("src/dom/content_blocker.rs"),
             manifest_dir.join("src/dom/cssom_view.rs"),
             manifest_dir.join("src/css/scroll_state.rs"),
             manifest_dir.join("src/dom/queries.rs"),
@@ -921,8 +919,10 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/highlight_styles.rs"),
             manifest_dir.join("src/dom/visual_viewport.rs"),
             manifest_dir.join("src/dom/box_description.rs"),
+            manifest_dir.join("src/dom/inspector_overlays.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
             manifest_dir.join("src/dom/xpath.rs"),
+            manifest_dir.join("src/html/accessibility_actions.rs"),
             manifest_dir.join("src/html/accessibility_data.rs"),
             manifest_dir.join("src/html/accessibility_tree.rs"),
             manifest_dir.join("src/html/document_accessibility.rs"),
@@ -1004,7 +1004,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/media_data.rs"),
             manifest_dir.join("src/html/media_controls.rs"),
             manifest_dir.join("src/html/media_presentation.rs"),
-            manifest_dir.join("src/html/picture_in_picture_player.rs"),
             manifest_dir.join("src/html/script.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
@@ -1173,9 +1172,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "NativeCompilationPurpose".to_string(),
         "FontFeatureValuesRuleKind".to_string(),
         "FfiUtf16View".to_string(),
-        "FfiMediaEnvironment".to_string(),
         "MediaFeatureEnvironment".to_string(),
-        "FfiSteadyViewport".to_string(),
     ];
     // A tree scope's counter styles are queued on the document host, which the layout header declares.
     declare_document_host_of_layout_header(&mut value_parser_config);
@@ -1251,8 +1248,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiNodeRecordReads".to_string(),
         "FfiStyleSheetResourceContextEntry".to_string(),
         "FfiCustomFunctionEntry".to_string(),
-        // Record demands cross as their raw values, as rustc assumes a narrower parameter arrives zero-extended.
-        "FfiRecordDemand".to_string(),
         "FfiDemandedPseudoElement".to_string(),
     ];
     expose_css_pixel_types_as_web_types(&mut style_engine_config);
@@ -1260,15 +1255,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     style_engine_config.export.rename.insert(
         "FfiCompositeOperation".to_string(),
         "Web::CSS::StyleValueFFI::FfiCompositeOperation".to_string(),
-    );
-    // A published effect's default easing is described as the compositing header describes one.
-    style_engine_config
-        .export
-        .exclude
-        .push("FfiEasingDescriptor".to_string());
-    style_engine_config.export.rename.insert(
-        "FfiEasingDescriptor".to_string(),
-        "Compositing::RustFFI::FfiEasingDescriptor".to_string(),
     );
     // A transition step's decision is asked of the engine in the style value header's terms.
     for name in ["FfiTransitionInput", "FfiTransitionAction", "FfiLaneTransition"] {
@@ -1327,7 +1313,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "NativeRule",
         "NativeRuleList",
         "NativeStyleSheet",
-        "FfiMediaEnvironment",
+        "MediaFeatureEnvironment",
         "FfiUtf16View",
     ] {
         style_engine_config
@@ -1339,18 +1325,14 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .after_includes
         .get_or_insert_with(String::new)
         .push_str(
-            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeRuleList; struct NativeStyleSheet; struct FfiMediaEnvironment; struct FfiUtf16View; }",
+            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeRuleList; struct NativeStyleSheet; struct MediaFeatureEnvironment; struct FfiUtf16View; }",
         );
     style_engine_config.export.exclude.push("FfiUtf16View".to_string());
 
     // An element's style record and the sizer of a memory report are opaque to C++, which holds each by pointer, and so
     // is an element's animation overlay, which crosses as the computed values header declares it.
-    // So are the working set an overlay is sampled in, and the environment it is sampled against.
-    for name in [
-        "AnimatedOverlay",
-        "AnimationWorkingSet",
-        "FfiStyleComputationEnvironment",
-    ] {
+    // So is the environment it is sampled against.
+    for name in ["AnimatedOverlay", "FfiStyleComputationEnvironment"] {
         style_engine_config
             .export
             .rename
@@ -1360,7 +1342,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .after_includes
         .get_or_insert_with(String::new)
         .push_str(
-            "\nnamespace Web::CSS::StyleEngineFFI { struct Record; struct HeapSizer; }\nnamespace Web::CSS::ComputedValuesFFI { struct AnimatedOverlay; struct AnimationWorkingSet; struct FfiStyleComputationEnvironment; }",
+            "\nnamespace Web::CSS::StyleEngineFFI { struct Record; struct HeapSizer; }\nnamespace Web::CSS::ComputedValuesFFI { struct AnimatedOverlay; struct FfiStyleComputationEnvironment; }",
         );
     // A list style type is read as the style value header declares it.
     style_engine_config.export.rename.insert(
@@ -1415,13 +1397,13 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/computation_inputs.rs"),
             manifest_dir.join("src/css/custom_property_registration.rs"),
             manifest_dir.join("src/css/style/document_style.rs"),
+            manifest_dir.join("src/css/style/environment_changes.rs"),
             manifest_dir.join("src/css/style/presentational_hints.rs"),
             parser_dir.join("src/css/ffi_support.rs"),
             manifest_dir.join("src/css/style/hover_lane.rs"),
             manifest_dir.join("src/css/element_states.rs"),
             manifest_dir.join("src/css/state_invalidation.rs"),
             parser_dir.join("src/platform/font_plugin.rs"),
-            out_dir.join("ffi_state_fact_generated.rs"),
         ],
         out_dir,
         Path::new("StyleEngineRustFFI.h"),
@@ -1647,21 +1629,17 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         Path::new("Layout/TreeBuilderRustFFI.h"),
     );
 
-    // The Web Animations timing model - namespace Web::Animations::RustFFI. An easing descriptor is the compositing
-    // header's.
+    // The Web Animations timing model - namespace Web::Animations::RustFFI.
     let mut animations_config = base_config.clone();
     animations_config.namespaces = Some(vec!["Web".to_string(), "Animations".to_string(), "RustFFI".to_string()]);
-    animations_config.export.exclude.push("FfiEasingDescriptor".to_string());
-    animations_config.export.rename.insert(
-        "FfiEasingDescriptor".to_string(),
-        "Compositing::RustFFI::FfiEasingDescriptor".to_string(),
-    );
     animations_config.includes.push("LibCompositing/RustFFI.h".to_string());
-    animations_config.export.exclude.push("EntryNode".to_string());
-    animations_config
-        .export
-        .rename
-        .insert("EntryNode".to_string(), "Web::DOM::Node const*".to_string());
+    for (rust_name, cpp_name) in [("NodeCell", "Web::DOM::Node"), ("EntryNode", "Web::DOM::Node const*")] {
+        animations_config.export.exclude.push(rust_name.to_string());
+        animations_config
+            .export
+            .rename
+            .insert(rust_name.to_string(), cpp_name.to_string());
+    }
     animations_config
         .after_includes
         .get_or_insert_with(String::new)
@@ -1733,50 +1711,11 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .rename
         .insert("CompositorAnimationEffectState".to_string(), "void".to_string());
-    // The host defines what the timeline records ask of documents, which the tests stub.
-    animations_config
-        .export
-        .exclude
-        .push("ladybird_animations_document_is_active".to_string());
-    animations_config
-        .export
-        .exclude
-        .push("web_animation_target_facts".to_string());
-    animations_config
-        .export
-        .exclude
-        .push("web_animation_note_rendering_trace_event".to_string());
-    animations_config
-        .export
-        .exclude
-        .push("web_animation_perform_host_effect".to_string());
-    for name in [
-        "web_animation_in_execution_context",
-        "web_animation_keep_alive_in",
-        "web_animation_with_root_vector",
-        "web_dom_element_ensure_animations",
-    ] {
-        animations_config.export.exclude.push(name.to_string());
-    }
-    // The host defines what the timelines associated with a document ask of it.
-    for name in [
-        "web_animation_document_animations",
-        "web_animation_document_clock",
-        "web_animation_document_is_in_hidden_navigable",
-        "web_animation_request_rendering_update",
-        "web_animation_schedule_wakeup",
-        "web_animation_prepare_to_take_frame_in",
-        "web_animation_find_scroll_timeline_boxes",
-        "web_animation_scroll_timeline_source",
-    ] {
-        animations_config.export.exclude.push(name.to_string());
-    }
-    // The timing the host publishes of an effect it samples, an effect it samples, and the source of a scroll timeline
-    // the host is asked about, which no function here takes.
+    // The timing the host publishes of an effect it samples, which no function here takes.
     animations_config
         .export
         .include
-        .extend(["EffectTimingSnapshot", "FfiTargetFacts", "FfiDocumentClock"].map(String::from));
+        .push("EffectTimingSnapshot".to_string());
     let animation_timing_dir = manifest_dir.join("../../LibCompositing/Rust/src/animation_timing");
     rerun_if_changed_recursively(&animation_timing_dir);
     generate_ffi_header(
@@ -1790,6 +1729,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/animations/animation_effect.rs"),
             manifest_dir.join("src/animations/animation_frame.rs"),
             manifest_dir.join("src/animations/effect.rs"),
+            manifest_dir.join("src/animations/compositor_timers.rs"),
             manifest_dir.join("src/animations/compositor_update.rs"),
             manifest_dir.join("src/animations/document_animations.rs"),
             manifest_dir.join("src/animations/element_animations.rs"),
@@ -1799,6 +1739,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/animations/css_events.rs"),
             manifest_dir.join("src/animations/keyframes.rs"),
             manifest_dir.join("src/animations/pending_animation_events.rs"),
+            manifest_dir.join("src/animations/rendering_trace.rs"),
             manifest_dir.join("src/animations/rendering_update.rs"),
             manifest_dir.join("src/animations/snapshot.rs"),
             manifest_dir.join("src/animations/throttling.rs"),
@@ -1882,12 +1823,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         layout_config.export.rename.insert(name.to_string(), "void".to_string());
         layout_config.export.exclude.push(name.to_string());
     }
-    // The host fills in a compositor animation request, and the host its keyframes resolve with, as the animation
-    // records ask it to, which no function here takes.
-    layout_config
-        .export
-        .include
-        .extend(["FfiCompositorAnimationRequest", "FfiCompositorAnimationHost"].map(String::from));
     // The render clock's hover takes the link of its page and those of its document as the DOM header declares them.
     for name in ["PageHoverLink", "DocumentHoverLinks"] {
         layout_config
@@ -1980,7 +1915,9 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/painting/viewport_mapping.rs"),
             manifest_dir.join("src/render_state/clock.rs"),
             manifest_dir.join("src/render_state/clock/hover.rs"),
+            manifest_dir.join("src/html/event_loop/clock_plan.rs"),
             manifest_dir.join("src/layout/script_entries.rs"),
+            manifest_dir.join("src/dom/text_cursor.rs"),
             manifest_dir.join("src/layout/query/inline_cursor.rs"),
             manifest_dir.join("src/painting/paint_changes.rs"),
             manifest_dir.join("src/painting/ffi/main_thread_entries.rs"),

@@ -6,6 +6,7 @@
 
 //! The steps of HTML elements that Rust runs, see dom/element_steps.rs.
 
+pub(crate) mod accessibility_actions;
 pub(crate) mod accessibility_changes;
 pub(crate) mod accessibility_data;
 pub(crate) mod accessibility_testing;
@@ -47,6 +48,7 @@ pub(crate) mod directionality;
 pub mod directive_state;
 pub(crate) mod document_accessibility;
 pub mod document_activation;
+pub(crate) mod document_followers;
 pub mod document_lifecycle;
 pub mod document_state;
 pub mod drag_and_drop;
@@ -118,7 +120,7 @@ pub(crate) mod options_collection;
 pub(crate) mod output;
 pub(crate) mod parser;
 pub mod pickers;
-pub(crate) mod picture_in_picture_player;
+pub mod picture_in_picture_player;
 pub mod pointer_input;
 pub(crate) mod popover;
 pub(crate) mod presentational_hints;

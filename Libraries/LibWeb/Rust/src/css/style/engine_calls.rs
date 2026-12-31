@@ -13,14 +13,15 @@
 use super::StyleEngine;
 use super::atoms::AtomLease;
 use super::bridge::{
-    FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiRecordDemand, FfiRecordDemandAnswer,
-    PseudoElementRecordDemand,
+    ElementRecordDemand, FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiRecordDemandAnswer,
+    PseudoElementRecordDemand, retain_host_record,
 };
 use super::custom_property_environments::{environment_identity, retained_store};
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
 use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
 use super::instrumentation::Counter;
+use super::pipeline::Record;
 use super::pipeline::compute::DocumentFonts;
 use super::pipeline::projection::ProjectionPublication;
 use super::publication::RecordDemand;
@@ -465,7 +466,8 @@ pub(crate) fn stage_element_declaration_delta(host: &DocumentHost, delta: &FfiEl
     unpublished.declarations.push(*delta);
 }
 
-/// Whether the host has arrivals, changes to placeholder visibility, unpublished writes or deferred validity states.
+/// Whether the host has arrivals, changes to placeholder visibility, unpublished writes, deferred validity states or
+/// changes to style sheets.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_recorded_input(host: &DocumentHost) -> bool {
     let memo = host.engine_memo();
@@ -473,6 +475,14 @@ pub extern "C" fn style_engine_has_recorded_input(host: &DocumentHost) -> bool {
         || memo.has_unpublished_element_writes()
         || memo.initial_features.pending_placeholder_styles.get()
         || !memo.nodes_with_deferred_validity_states.borrow().is_empty()
+        || memo.has_sheet_input.get()
+}
+
+/// Publishes the rule caches of the document's style scopes that changed since they were last published.
+pub(super) fn publish_stale_rule_caches(document: NodeRef) {
+    if host_of(document).engine_memo().has_sheet_input.get() {
+        super::scope_sheets::publish_rule_caches_of_document(document);
+    }
 }
 
 pub(super) fn record_deferred_validity_states(main_thread: &mut MainThread<'_>, document: NodeRef) {
@@ -542,35 +552,24 @@ pub(crate) fn held_environment(host: &DocumentHost, node: StyleNodeID, pseudo: O
     }
 }
 
-/// The nodes whose style depends on the axes of the viewport `moved_axes` names, as `StyleEnvironment` bits, handed
-/// to `append` one by one.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append` must take each node synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
+/// The nodes whose style depends on the axes of the viewport `moved_axes` names.
+pub(super) fn viewport_dependent_nodes(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    moved_axes: u8,
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, u32),
-) {
-    let moved = super::input_types::StyleEnvironment::from_bits(moved_axes);
-    let nodes = with_engine_and_arena(read, host, |engine, arena| {
+    moved_axes: super::input_types::StyleEnvironment,
+) -> Vec<StyleNodeID> {
+    with_engine_and_arena(read, host, |engine, arena| {
         let mut nodes = engine.computed_group_sets.viewport_dependent_nodes();
         if let Some(live) = engine.retained.live_style.as_ref() {
-            nodes.retain(|&node| StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved)));
+            nodes.retain(|&node| {
+                StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved_axes))
+            });
         }
         nodes.extend(arena.nodes_with_first_line_reading_viewport().map(StyleNodeID::raw));
         nodes.sort_unstable();
         nodes.dedup();
-        nodes
-    });
-    for node in nodes {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { append(context, node) };
-    }
+        nodes.into_iter().filter_map(StyleNodeID::from_raw).collect()
+    })
 }
 
 /// Has the engine keep the random base values of the keys that name the element whose style node `node` was, as the
@@ -595,19 +594,16 @@ pub(crate) fn unpark_element_random_base_values(host: &DocumentHost, node: Style
     queue(host, EngineWrite::UnparkRandomBaseValues { node, slot });
 }
 
-/// Answer a read of one element's style the host makes before the next style update.
-///
-/// NB: The demand arrives as a `u32`. rustc assumes a narrower parameter arrives zero-extended, which x86-64 callers
-///     need not do, and GCC does not.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_answer_record_demand(
+/// The record that answers a read of one element's style the host makes before the next style update.
+pub(crate) fn answer_element_record_demand(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    node: u32,
-    demand: u32,
-) -> FfiRecordDemandAnswer {
-    let demand = FfiRecordDemand::from_raw(demand).expect("the host demands a record it names");
-    ask_record_demand(host, read, node, RecordDemand::Element(demand))
+    node: StyleNodeID,
+    demand: ElementRecordDemand,
+) -> Option<Arc<Record>> {
+    let answer = ask_record_demand(host, read, node, RecordDemand::Element(demand));
+    // SAFETY: The engine holds the record it answers with until the element's styles are next read or settled.
+    unsafe { retain_host_record(answer.record.host_record.cast()) }
 }
 
 /// Answer a read of one of an element's pseudo-elements the host makes before the next style update. `name_argument`
@@ -624,7 +620,7 @@ pub(crate) fn answer_pseudo_element_record_demand(
     ask_record_demand(
         host,
         read,
-        node.raw(),
+        node,
         RecordDemand::PseudoElement(demand, pseudo_element, name_argument),
     )
 }
@@ -632,12 +628,9 @@ pub(crate) fn answer_pseudo_element_record_demand(
 fn ask_record_demand(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    node: u32,
+    node: StyleNodeID,
     demand: RecordDemand,
 ) -> FfiRecordDemandAnswer {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return FfiRecordDemandAnswer::default();
-    };
     with_engine(read, host, |engine| {
         super::bridge::answer_record_demand(engine, node, demand)
     })
@@ -661,6 +654,9 @@ pub(crate) struct EngineMemo {
     /// The nodes that wait to arrive in the document's style engine.
     pub(crate) arrivals: super::arrivals::Arrivals,
     pub(crate) initial_features: super::arrival_walk::InitialFeatures,
+    /// Whether a style sheet of the document changed. Layout and animations read what style scopes publish of their
+    /// rules, so this is recorded input, even if no element's style depends on what changed.
+    pub(super) has_sheet_input: std::cell::Cell<bool>,
     /// The host's writer of the projection rows of its document's elements, which nothing else writes.
     pub(in crate::css::style) projection: std::cell::RefCell<super::pipeline::projection::ProjectionWriter>,
     /// What the host wrote beside the rows since its last barrier.
@@ -704,6 +700,16 @@ pub(crate) struct EngineMemo {
 }
 
 impl EngineMemo {
+    /// Has the next style update or geometry read of `document` take in a change of its style sheets.
+    pub(super) fn note_sheet_input(&self, document: NodeRef) {
+        if self.has_sheet_input.get() {
+            return;
+        }
+        // SAFETY: The document is live.
+        unsafe { super::arrivals::web_css_request_frame_for_first_recorded_input(document.cell(), false) };
+        self.has_sheet_input.set(true);
+    }
+
     pub(super) fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
         self.style_nodes.trace(visitor);
         self.scratch_trim_timer.trace(visitor);
@@ -831,6 +837,7 @@ impl Default for EngineMemo {
             style_nodes: Default::default(),
             arrivals: Default::default(),
             initial_features: Default::default(),
+            has_sheet_input: Default::default(),
             projection: Default::default(),
             unpublished: Default::default(),
             style_self_check: super::pipeline::SelfCheckSettings::from_environment(),
@@ -993,11 +1000,9 @@ impl DeferredInputs {
                 reaction,
                 inherited_style_groups,
             } => (node, reaction, inherited_style_groups),
-            StyleChange::RecordContainerQueryInput { node } => (
-                Some(node),
-                STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
-                0,
-            ),
+            StyleChange::RecordContainerQueryInput { node } => {
+                (node, STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE, 0)
+            }
             StyleChange::ConsumeElementStyleInput { node } => {
                 if let Ok(index) = self.search(node) {
                     self.inputs.remove(index);
@@ -1014,9 +1019,6 @@ impl DeferredInputs {
                 return;
             }
             _ => return,
-        };
-        let Some(node) = node else {
-            return;
         };
         if reaction == 0 {
             return;

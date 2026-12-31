@@ -124,6 +124,7 @@
 #include <LibWebView/WebUI/SupportUI.h>
 #include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
+#include <RustFFI.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <LibWebView/TerminalWebView.h>
@@ -3109,6 +3110,14 @@ ErrorOr<void> Application::launch_services()
     m_helper_output_relay = HelperOutputRelay::create();
 #endif
     m_process_manager = make<ProcessManager>();
+#if defined(AK_OS_LINUX)
+    if (!m_browser_options.headless_mode.has_value() && !m_browser_options.webdriver_browser_endpoint.has_value()) {
+        FFI::frame_threads_enable_raising();
+        FFI::frame_threads_raise_main_thread(Core::System::getpid());
+        if (auto process_id = ui_process_id(); process_id.has_value())
+            FFI::frame_threads_raise_main_thread(*process_id);
+    }
+#endif
     m_process_manager->on_process_exited = [this](Process&& process, Optional<int> exit_status) {
         process_did_exit(move(process), exit_status);
     };
@@ -3486,7 +3495,7 @@ JsonObject Application::platform_features_report() const
 {
     JsonObject report;
     report.set("features"sv, platform_features_json({}));
-    report.set("describes_gpu"sv, PlatformFeatures::this_build.paints_through_vulkan);
+    report.set("describes_gpu"sv, PlatformFeatures::this_build.paints_through_vulkan || PlatformFeatures::this_build.shares_direct3d_textures);
     report.set("describes_ffmpeg"sv, PlatformFeatures::this_build.decodes_video_through_vulkan());
     report.set("facts"sv, m_system_facts.to_json());
     if (m_system_facts.probe_failure.has_value())
@@ -3502,6 +3511,9 @@ ByteString Application::describe_platform_features_for_report(Optional<FeaturePr
     if (auto const& gpu = m_system_facts.gpu; gpu.has_value()) {
         builder.appendff("GPU device: {} ({:04x}:{:04x})\n", gpu->device_name, gpu->vendor_id, gpu->device_id);
         builder.appendff("GPU driver: {} {}\n", gpu->driver_name, gpu->driver_info);
+    } else if (auto const& direct3d = m_system_facts.direct3d; direct3d.has_value()) {
+        builder.appendff("GPU device: {} ({:04x}:{:04x})\n", direct3d->device_name, direct3d->vendor_id, direct3d->device_id);
+        builder.appendff("GPU driver: {}\n", direct3d->driver_version);
     }
 
     // The identity is unique to the machine, and no rule reads it.
@@ -4295,6 +4307,10 @@ NonnullOwnPtr<DefaultBrowser> Application::create_default_browser()
 
 ChildIdentity Application::add_child_process(WebView::Process&& process)
 {
+#if defined(AK_OS_LINUX)
+    if (process.type() == ProcessType::Compositor)
+        FFI::frame_threads_raise_main_thread(process.pid());
+#endif
     return m_process_manager->add_process(move(process));
 }
 
@@ -5468,7 +5484,7 @@ void Application::remove_storage_change_listener(DevTools::TabDescription const&
         view->remove_storage_change_listener(listener_id);
 }
 
-void Application::inspect_indexed_database_storage(DevTools::TabDescription const& description, OnIndexedDBInspectionComplete on_complete) const
+static void inspect_indexed_databases(DevTools::TabDescription const& description, Web::IndexedDB::InspectionRequest request, String const& host, JsonValue names, JsonValue options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
 {
     auto view = ViewImplementation::find_view_by_id(description.id);
     if (!view.has_value()) {
@@ -5476,51 +5492,32 @@ void Application::inspect_indexed_database_storage(DevTools::TabDescription cons
         return;
     }
 
-    view->inspect_indexed_database_storage(move(on_complete));
+    view->inspect_indexed_databases(request, host, move(names), move(options), move(on_complete));
+}
+
+void Application::inspect_indexed_database_storage(DevTools::TabDescription const& description, OnIndexedDBInspectionComplete on_complete) const
+{
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::InspectStorage, {}, {}, {}, move(on_complete));
 }
 
 void Application::inspect_indexed_database_objects(DevTools::TabDescription const& description, String const& host, Optional<JsonArray> names, JsonObject options, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->inspect_indexed_database_objects(host, move(names), move(options), move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::InspectObjects, host, names.has_value() ? JsonValue { names.release_value() } : JsonValue {}, move(options), move(on_complete));
 }
 
 void Application::delete_indexed_database(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->delete_indexed_database(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::DeleteDatabase, host, name, {}, move(on_complete));
 }
 
 void Application::clear_indexed_database_object_store(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->clear_indexed_database_object_store(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::ClearObjectStore, host, name, {}, move(on_complete));
 }
 
 void Application::delete_indexed_database_record(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->delete_indexed_database_record(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::DeleteRecord, host, name, {}, move(on_complete));
 }
 
 u64 Application::add_indexed_database_change_listener(DevTools::TabDescription const& description, OnIndexedDatabaseChange on_indexed_database_change) const

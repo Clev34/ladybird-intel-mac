@@ -14,15 +14,14 @@ use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
 use libcompositing_rust::video_frame_hold::VideoFrameHold;
 use libcompositing_rust::video_frame_presentation_page::PresentedFrame;
-use libcore_rust::core_event_loop::CoreEventLoop;
-use libcore_rust::event_loop_handle::{LoopBoundWeak, Timer};
-use libgc_api::WeakImpl;
 use libmedia_rust::video_sink_handle::VideoSinkHandle as MediaVideoSinkHandle;
 
 use crate::compositor::active_video_sink::{ActiveVideoSink, VideoFrameCounts};
 use crate::compositor::connection::CompositorConnection;
 use crate::css::css_enums::visibility;
 use crate::css::resolved_value::{has_committed_box, node_style};
+use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::cssom_view::{host_of, layout_node};
@@ -32,13 +31,14 @@ use crate::dom::hooks::MediaStep;
 use crate::dom::intersection_observation::intersection_observer_hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::weak_node::{NodeTimer, Repeats, WeakNode};
 use crate::html::html_video_element::{
     self, VideoRepresentation, current_representation, has_video_frame_request_callbacks, is_shown_elsewhere,
     visual_clones, visual_source,
 };
 use crate::html::media::{
     HAVE_CURRENT_DATA, MEDIA_HAS_STARTED_PLAYBACK, MEDIA_HOLDS_SCREEN_WAKE_LOCK, MEDIA_IS_PLAYING_AUDIO,
-    MediaElementState, media_core, playback_manager, step, weak_element, with_live_element,
+    MediaElementState, media_core, playback_manager, step,
 };
 use crate::html::media_controls;
 use crate::html::media_data::ops;
@@ -56,43 +56,10 @@ unsafe extern "C" {
     fn web_dom_document_hold_screen_wake_lock(document: RawNodeRef, holds: bool);
 }
 
-/// A timer that runs its steps with a media element, unless that was collected.
-pub(super) struct ElementTimer {
-    pub(super) timer: Timer,
-    _element: Rc<WeakImpl>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Repeats {
-    No,
-    Yes,
-}
-
-impl ElementTimer {
-    pub(super) fn new(
-        element: NodeRef,
-        interval_in_milliseconds: i64,
-        repeats: Repeats,
-        steps: fn(&mut MainThread<'_>, NodeRef),
-    ) -> Self {
-        let element = Rc::new(weak_element(element));
-        let event_loop = CoreEventLoop::current();
-        let weak = LoopBoundWeak::new(event_loop.clone(), Rc::downgrade(&element));
-        let interval = Duration::from_milliseconds(interval_in_milliseconds);
-        let on_timeout = move || {
-            if let Some(element) = weak.upgrade() {
-                with_live_element(&element, steps);
-            }
-        };
-        let timer = match repeats {
-            Repeats::No => Timer::create_single_shot(event_loop, interval, on_timeout),
-            Repeats::Yes => Timer::create_repeating(event_loop, interval, on_timeout),
-        };
-        Self {
-            timer,
-            _element: element,
-        }
-    }
+/// Whether the windows of this process are those of tests.
+pub(crate) fn window_is_in_test_mode() -> bool {
+    // SAFETY: The function reads a flag of the process.
+    unsafe { web_html_window_in_test_mode() }
 }
 
 /// What a media element keeps of the video sink that it shows, and of those it showed before.
@@ -103,7 +70,7 @@ pub(super) struct VideoSinkState {
     /// unstarted until the first decision.
     is_ticking: Cell<Option<bool>>,
     frame_was_recently_captured: Cell<bool>,
-    capture_keepalive_timer: OnceCell<ElementTimer>,
+    capture_keepalive_timer: OnceCell<NodeTimer>,
     frame_counts_of_released_sinks: Cell<VideoFrameCounts>,
     frame_counts_at_last_load: Cell<VideoFrameCounts>,
 }
@@ -131,11 +98,11 @@ pub(crate) fn attach_selected_video_track_sink(
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
     let handle = playback_manager.reserve_video_sink_handle(track_identifier);
     if is_video(element) {
-        let weak = weak_element(element);
+        let weak = WeakNode::new(element);
         playback_manager.set_video_resize_handler(
             handle,
             Some(Rc::new(move |size| {
-                with_live_element(&weak, |main_thread, video| {
+                weak.with_live(|main_thread, video| {
                     let dimensions = Some((size.width(), size.height()));
                     html_video_element::set_intrinsic_video_dimensions(main_thread, video, dimensions);
                 });
@@ -268,8 +235,8 @@ pub(crate) fn release_presented_video_frame_held_for_callbacks(video: NodeRef) {
     }
 }
 
-/// The frame that `video` shows, if it shows one.
-pub(crate) fn capture_current_frame(main_thread: &mut MainThread<'_>, video: NodeRef) -> Option<Rc<VideoFrameHold>> {
+/// The sink that `video` shows, if it shows one, with its frame ready to be captured.
+fn sink_to_capture(main_thread: &mut MainThread<'_>, video: NodeRef) -> Option<Rc<ActiveVideoSink>> {
     const CAPTURE_KEEPALIVE_TIMEOUT_MS: i64 = 5000;
     const CAPTURE_CATCH_UP_LIMIT: Duration = Duration::from_milliseconds(500);
 
@@ -279,7 +246,7 @@ pub(crate) fn capture_current_frame(main_thread: &mut MainThread<'_>, video: Nod
     state
         .capture_keepalive_timer
         .get_or_init(|| {
-            ElementTimer::new(
+            NodeTimer::new(
                 video,
                 CAPTURE_KEEPALIVE_TIMEOUT_MS,
                 Repeats::No,
@@ -300,11 +267,22 @@ pub(crate) fn capture_current_frame(main_thread: &mut MainThread<'_>, video: Nod
     //     bound, so that a sink that never catches up times the test out rather than depending on load.
     if media_core(&video).ready_state.get() >= HAVE_CURRENT_DATA && !sink.frame_is_up_to_date() {
         sync_video_sink_ticking(main_thread, video, true);
-        // SAFETY: The function reads a flag of the process.
-        let in_test_mode = unsafe { web_html_window_in_test_mode() };
-        sink.bring_frame_up_to_date((!in_test_mode).then(|| MonotonicTime::now() + CAPTURE_CATCH_UP_LIMIT));
+        sink.bring_frame_up_to_date((!window_is_in_test_mode()).then(|| MonotonicTime::now() + CAPTURE_CATCH_UP_LIMIT));
     }
-    sink.capture_current_frame()
+    Some(sink)
+}
+
+/// The frame that `video` shows, if it shows one.
+pub(crate) fn capture_current_frame(main_thread: &mut MainThread<'_>, video: NodeRef) -> Option<Rc<VideoFrameHold>> {
+    sink_to_capture(main_thread, video)?.capture_current_frame()
+}
+
+/// The frame that `video` shows, and the frame's time in the media, if it shows one.
+pub(crate) fn capture_current_frame_and_media_time(
+    main_thread: &mut MainThread<'_>,
+    video: NodeRef,
+) -> Option<(Rc<VideoFrameHold>, Duration)> {
+    sink_to_capture(main_thread, video)?.capture_current_frame_and_media_time()
 }
 
 /// Whether the box of `element` paints in its document.
@@ -491,27 +469,45 @@ pub(crate) fn update_audio_play_state(_: &mut MainThread<'_>, element: NodeRef) 
     (ops().audio_play_state_changed)(element.cell());
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_document_visibility_changed(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
+pub(super) fn document_visibility_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let document = element.document();
     let sink_predicate_may_query_layout_node = document.document_core().is_hidden() || layout_is_up_to_date(document);
     if sink_predicate_may_query_layout_node {
-        sync_video_sink_ticking(&mut main_thread, element, true);
+        sync_video_sink_ticking(main_thread, element, true);
     }
-    update_screen_wake_lock(&mut main_thread, element);
+    update_screen_wake_lock(main_thread, element);
 }
 
 /// Has `element`, a media element, follow that it became or no longer is the Picture-in-Picture element of its
 /// document.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_picture_in_picture_element_changed(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    media_controls::update(&mut main_thread, element);
+fn picture_in_picture_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    media_controls::update(main_thread, element);
     // NB: A Picture-in-Picture video stays on screen while its document is hidden, so it may keep the screen awake.
-    update_screen_wake_lock(&mut main_thread, element);
+    update_screen_wake_lock(main_thread, element);
     // Being the Picture-in-Picture element is part of a video's paint facts, apart from anything its controls change.
-    push_video_paint_facts(&mut main_thread, element);
+    push_video_paint_facts(main_thread, element);
+}
+
+/// Sets the Picture-in-Picture element of `document`, a video element, or none.
+pub(crate) fn set_picture_in_picture_element(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: Option<NodeRef>,
+) {
+    let old_element = document.document_core().picture_in_picture_element();
+    if old_element == element {
+        return;
+    }
+    document.document_core().set_picture_in_picture_element(element);
+    if let Some(old_element) = old_element {
+        record_element_state_changed(old_element, StateFact::PictureInPicture, false);
+    }
+    if let Some(element) = element {
+        record_element_state_changed(element, StateFact::PictureInPicture, true);
+    }
+    for changed_element in [old_element, element].into_iter().flatten() {
+        picture_in_picture_element_changed(main_thread, changed_element);
+    }
 }
 
 /// Has the new box of `video` paint what the element shows.

@@ -20,9 +20,6 @@
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/Animations/RecordHandles.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/CharacterData.h>
@@ -42,12 +39,10 @@
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
@@ -58,6 +53,7 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLStyleElement.h>
@@ -88,9 +84,7 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/Scrolling.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/SVG/TagNames.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
@@ -188,9 +182,8 @@ Node::RareData& Node::ensure_rare_data() const
     return *m_rare_data;
 }
 
-// NB: libweb_rust skips this for a node without a node directory slot, and DOM::Element::finalize() for an element
-//     without one and without animations (see Rust/src/dom/node_objects.rs and Rust/src/dom/prefix.rs). Anything
-//     added here must be added to those checks.
+// NB: libweb_rust skips this for a node without a node directory slot (see Rust/src/dom/node_objects.rs and
+//     Rust/src/dom/prefix.rs). Anything added here must be added to those checks.
 void Node::finalize()
 {
     Base::finalize();
@@ -804,11 +797,6 @@ bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
     return default_namespace == namespace_;
 }
 
-bool Node::is_inert() const
-{
-    return RustFFI::rust_html_is_inert(this);
-}
-
 Utf16String Node::debug_description() const
 {
     Utf16StringBuilder builder;
@@ -995,13 +983,6 @@ public:
         document->document().page().client().page_did_change_theme_color(Color::from_bgra(color));
     }
 
-    static void supported_color_schemes_changed(Node* document_node)
-    {
-        auto& document = as<Document>(*document_node);
-        document.record_style_environment_change(StyleEnvironmentChange::ColorScheme);
-        document.set_needs_media_query_evaluation();
-    }
-
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
     static void set_referrer_policy_from_meta_content(Node* document, size_t raw_content)
     {
@@ -1078,11 +1059,6 @@ public:
     static void repaint_images_associated_with_area(Node* area)
     {
         HTML::repaint_images_associated_with_area(as<HTML::HTMLElement>(*area));
-    }
-
-    static bool text_control_step(Node* text_control, RustFFI::TextControlStep step)
-    {
-        return HTML::run_text_control_step(as<HTML::FormAssociatedTextControlElement>(*text_control), step);
     }
 
     static bool show_validation_message(Node* control)
@@ -1194,48 +1170,11 @@ public:
         VERIFY_NOT_REACHED();
     }
 
-    static bool fullscreen_step(Node* node, RustFFI::FullscreenStep step, bool flag)
+    static void request_rendering_update(Node* node)
     {
-        switch (step) {
-        case RustFFI::FullscreenStep::FullscreenFlagChanged: {
-            auto& element = as<Element>(*node);
-            // https://w3c.github.io/picture-in-picture/#fullscreen
-            // It is RECOMMENDED that when a Picture-in-Picture element's fullscreen flag is set, the user agent runs
-            // these steps:
-            // AD-HOC: These steps are from the overhaul proposed in https://github.com/w3c/picture-in-picture/pull/260.
-            if (flag && element.is_picture_in_picture_element()) {
-                // 1. Let doc be the Picture-in-Picture element's node document.
-                auto& document = element.document();
-
-                // 2. Enqueue the following steps to doc's picture-in-picture parallel queue:
-                //    1. Run the exit Picture-in-Picture algorithm given doc and null.
-                document.page().picture_in_picture_controller().enqueue_exit(document, nullptr);
-            }
-            return false;
-        }
-        case RustFFI::FullscreenStep::RequestRenderingUpdate: {
-            auto& document = as<Document>(*node);
-            set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
-            document.page().client().request_frame_for(document);
-            return false;
-        }
-        }
-        VERIFY_NOT_REACHED();
-    }
-
-    static void marquee_step(Node* marquee, RustFFI::MarqueeStep step, u64 generation)
-    {
-        auto& element = as<HTML::HTMLElement>(*marquee);
-        auto& document = element.document();
-        switch (step) {
-        case RustFFI::MarqueeStep::ScheduleFrame:
-            document.schedule_marquee_frame(element, generation);
-            return;
-        case RustFFI::MarqueeStep::CancelFrame:
-            document.cancel_marquee_frame(element);
-            return;
-        }
-        VERIFY_NOT_REACHED();
+        auto& document = as<Document>(*node);
+        set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+        document.page().client().request_frame_for(document);
     }
 
     static bool select_step(Node* select, RustFFI::SelectStep step)
@@ -1332,7 +1271,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .tell_pointers_of_removal = RustDOMHooks::tell_pointers_of_removal,
     .document_element_leaves = RustDOMHooks::document_element_leaves,
     .throw_not_supported_error = RustDOMHooks::throw_not_supported_error,
-    .selected_range_changed = RustRangeHooks::selected_range_changed,
     .update_primary_selection = [](Node* document) { as<Document>(*document).page().update_primary_selection(); },
     .request_frame_for_pending_repaint = [](Node* document) { as<Document>(*document).request_frame_for_pending_repaint(); },
     .create_range = RustDOMHooks::create_range,
@@ -1340,29 +1278,25 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .mutation_side_effects = RustDOMHooks::mutation_side_effects,
     .ensure_attribute_map = [](Node* element) { (void)static_cast<Element&>(*element).attributes(); },
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
-    .selection_range_changed = Selection::RustSelectionHooks::selection_range_changed,
-    .selection_moved_by_user = Selection::RustSelectionHooks::selection_moved_by_user,
     .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
     .drop_hook_exception = [](RustFFI::HookException* exception) { WebIDL::discard_exception(take_hook_exception(*exception)); },
     .element_steps = {
         .document_title_changed = RustDOMHooks::document_title_changed,
         .keyboard_scroll_dom_tree_changed = RustDOMHooks::keyboard_scroll_dom_tree_changed,
         .theme_color_changed = RustDOMHooks::theme_color_changed,
-        .supported_color_schemes_changed = RustDOMHooks::supported_color_schemes_changed,
         .set_referrer_policy_from_meta_content = RustDOMHooks::set_referrer_policy_from_meta_content,
         .enforce_meta_content_security_policy = RustDOMHooks::enforce_meta_content_security_policy,
         .appropriate_template_contents_owner_document = RustDOMHooks::appropriate_template_contents_owner_document,
         .accessibility_tree_changed = RustDOMHooks::accessibility_tree_changed,
         .repaint_images_associated_with_area = RustDOMHooks::repaint_images_associated_with_area,
         .format_date_time_parts = HTML::format_date_time_parts,
-        .text_control_step = RustDOMHooks::text_control_step,
+        .did_focus_web_authentication_field = [](Node* document) { document->document().page().client().page_did_focus_web_authentication_field(document->document().id()); },
         .show_validation_message = RustDOMHooks::show_validation_message,
         .plan_form_navigation = RustDOMHooks::plan_form_navigation,
         .focus_step = RustDOMHooks::focus_step,
         .focus_action = RustDOMHooks::focus_action,
-        .fullscreen_step = RustDOMHooks::fullscreen_step,
+        .request_rendering_update = RustDOMHooks::request_rendering_update,
         .keyboard_scroll_editability_changed = HTML::keyboard_scroll_editability_changed,
-        .marquee_step = RustDOMHooks::marquee_step,
         .remove_task = RustDOMHooks::remove_task,
         .main_thread_task_generation = [] { return HTML::main_thread_event_loop().task_generation(); },
         .select_step = RustDOMHooks::select_step,
@@ -1375,17 +1309,14 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .scripting_is_disabled = RustDOMHooks::scripting_is_disabled,
     },
     .editing = {
-        .editing_history_state_changed = Editing::RustEditingHooks::editing_history_state_changed,
-        .set_inline_style_property = Editing::RustEditingHooks::set_inline_style_property,
-        .did_make_user_edit = Editing::RustEditingHooks::did_make_user_edit,
-        .scroll_selection_focus_into_view = Editing::RustEditingHooks::scroll_selection_focus_into_view,
-        .writing_suggestion_changed = Editing::RustEditingHooks::writing_suggestion_changed,
-        .can_draw_writing_suggestion_at = Editing::RustEditingHooks::can_draw_writing_suggestion_at,
+        .editing_history_state_changed = [](Node* document, bool can_undo, bool can_redo) { document->document().page().client().page_did_update_editing_history_state(can_undo, can_redo); },
+        .had_user_edits_changed = [](Node* document) {
+            if (auto navigable = document->document().navigable())
+                navigable->page().update_had_user_edits(); },
     },
     .key_input = {
         .event_handler_of_document = web_page_event_handler_of_document,
         .facts = web_page_key_input_facts,
-        .editing_services = Editing::web_page_editing_services,
         .event_handler_step = Web::EventHandler::key_input_step,
     },
 };

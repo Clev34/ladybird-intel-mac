@@ -16,8 +16,8 @@ use crate::css::css_enums;
 use crate::css::selector::PseudoElementType;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_current_state;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::computed_style_read::is_in_display_none_subtree;
+use crate::css::style::input_types::StateFact;
 use crate::css::style::replaced_content::record_replaced_content_input;
 use crate::dom::pre_insert::append;
 use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
@@ -28,7 +28,7 @@ use libgc_api::Trace;
 use crate::css::property_metadata::property_id;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{ListenerSteps, listen_for_events};
-use crate::dom::element::{Element, as_element};
+use crate::dom::element::{Element, as_element, set_inline_style_property};
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
@@ -45,7 +45,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
-use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::string_replace_all;
@@ -455,7 +454,7 @@ pub(crate) fn update_text_input_decorations(main_thread: &mut MainThread<'_>, in
 fn update_text_decorations(main_thread: &mut MainThread<'_>, input: NodeRef, placeholder_update: PlaceholderUpdate) {
     // Whether the placeholder shows is decided by the control's value, which no attribute carries,
     // so `:placeholder-shown` moves with it and the style engine has to be told.
-    record_current_state(main_thread, input, FfiStateFact::PlaceholderShown);
+    record_current_state(main_thread, input, StateFact::PlaceholderShown);
 
     if let Some(button) = shadow_parts(input).and_then(|parts| part(&parts.search_clear_button)) {
         if text_control_core(&input).value.units().is_empty() {
@@ -873,7 +872,7 @@ fn create_color_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
     let parts = ensure_shadow_parts(main_thread, input);
     let color_well = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.color_well_element, Some(color_well));
-    hooks::set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&color));
+    set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&color));
     append(main_thread, swatch_wrapper, color_well);
     associate(main_thread, color_well, PseudoElementType::ColorSwatch);
 }
@@ -881,7 +880,7 @@ fn create_color_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
 fn update_color_well_element(main_thread: &mut MainThread<'_>, input: NodeRef) {
     if let Some(color_well) = shadow_parts(input).and_then(|parts| part(&parts.color_well_element)) {
         let value = text_control_core(&input).value();
-        hooks::set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&value));
+        set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&value));
     }
 }
 

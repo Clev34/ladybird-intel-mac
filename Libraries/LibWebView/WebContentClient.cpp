@@ -70,6 +70,7 @@
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebUI.h>
 #include <LibWebView/WorkerAgentManager.h>
+#include <RustFFI.h>
 
 namespace WebView {
 
@@ -445,6 +446,27 @@ bool WebContentClient::all_tabs_are_hidden() const
     return has_open_page;
 }
 
+bool WebContentClient::shows_a_tab() const
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (page->is_open() && page->has_traversable() && page->traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
+            return true;
+    }
+    return false;
+}
+
+void WebContentClient::update_priority_of_frame_threads()
+{
+#if defined(AK_OS_LINUX)
+    if (!is_open())
+        return;
+    if (shows_a_tab())
+        FFI::frame_threads_raise_page_process(pid());
+    else
+        FFI::frame_threads_lower(pid());
+#endif
+}
+
 void WebContentClient::did_change_visibility_of_a_tab()
 {
     did_change_activity();
@@ -546,16 +568,28 @@ bool WebContentClient::may_run_in_background() const
     return true;
 }
 
+static ErrorOr<void> move_process_to_or_from_background(pid_t process_id, Core::Platform::RunInBackground in_background)
+{
+#if defined(AK_OS_LINUX)
+    FFI::background_processes_move(process_id, in_background == Core::Platform::RunInBackground::Yes);
+    return {};
+#else
+    return Core::Platform::set_process_in_background(process_id, in_background);
+#endif
+}
+
 void WebContentClient::did_change_activity()
 {
     // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
     if (m_runs_in_background && is_open()) {
         // NB: If this fails, the next change tries again.
-        if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+        if (auto result = move_process_to_or_from_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
             warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
         else
             m_runs_in_background = false;
     }
+
+    update_priority_of_frame_threads();
 
     if (!all_tabs_are_hidden()) {
         if (m_run_in_background_timer)
@@ -586,7 +620,7 @@ void WebContentClient::run_in_background_if_possible()
     }
     // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
     m_runs_in_background = true;
-    if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+    if (auto result = move_process_to_or_from_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
         warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
 }
 

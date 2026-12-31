@@ -12,7 +12,6 @@
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
-#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
@@ -33,14 +32,12 @@
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -51,6 +48,7 @@
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
@@ -60,11 +58,9 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebDriver/JSON.h>
@@ -98,7 +94,6 @@ Page::Page(GC::Ref<PageClient> client)
     : m_client(client)
     , m_state(*web_page_state_create(*this, client))
     , m_history_executor(GC::Heap::the().allocate<HTML::HistoryExecutor>(*this))
-    , m_picture_in_picture_controller(GC::Heap::the().allocate<PictureInPicture::PictureInPictureController>(*this))
     , m_hover_link(DOM::RustFFI::rust_page_hover_link_create())
 {
 }
@@ -186,10 +181,8 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_top_level_traversable);
     visitor.visit(m_navigables_being_destroyed);
     visitor.visit(m_history_executor);
-    visitor.visit(m_picture_in_picture_controller);
     visitor.visit(m_client);
     visitor.visit(m_state);
-    visitor.visit(m_find_in_page_session);
     visitor.visit(m_on_pending_dialog_closed);
     visitor.visit(m_offscreen_canvases_pending_placeholder_commit);
 
@@ -239,6 +232,57 @@ GC::Ptr<HTML::LocalNavigable> Page::hosted_focused_navigable() const
     return as_if<HTML::LocalNavigable>(focused_navigable().ptr());
 }
 
+DOM::Node* Page::node_for_accessibility(UniqueNodeID node_id) const
+{
+    auto* node = DOM::Node::from_unique_id(node_id);
+    return node && &node->document().page() == this ? node : nullptr;
+}
+
+GC::Ptr<DOM::Element> Page::element_for_accessibility_press(UniqueNodeID node_id)
+{
+    auto* node = node_for_accessibility(node_id);
+    return node ? as_if<DOM::Element>(DOM::RustFFI::rust_accessibility_element_to_press(node)) : nullptr;
+}
+
+bool Page::perform_accessibility_action(UniqueNodeID node_id, StringView action, WebView::AccessibilityActionValue const& value)
+{
+    using namespace DOM::RustFFI;
+    auto* node = node_for_accessibility(node_id);
+    if (!node)
+        return false;
+    if (action == "focus"sv)
+        return rust_accessibility_focus(node);
+    if (action == "scroll_into_view"sv)
+        return rust_accessibility_scroll_into_view(node);
+    if (auto const* number = value.get_pointer<double>(); number && action == "set_value"sv)
+        return rust_accessibility_set_value(node, *number);
+    if (auto const* range = value.get_pointer<WebView::AccessibilityTextRange>(); range && action == "set_text_selection"sv)
+        return rust_accessibility_select_text(node, range->start, range->end);
+    if (auto const* text = value.get_pointer<Utf16String>(); text && action.is_one_of("set_text"sv, "replace_selected_text"sv))
+        return rust_accessibility_replace_text(node, text->raw_identity(), action == "set_text"sv);
+    return false;
+}
+
+InputMethodState Page::input_method_state()
+{
+    auto navigable = hosted_focused_navigable();
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document)
+        return {};
+    auto caret_rect = document->current_caret_rect();
+    auto state = DOM::RustFFI::rust_editing_input_method_state(document.ptr());
+    return {
+        .caret_rect = caret_rect.map([&](auto const& rect) { return enclosing_device_rect(rect); }),
+        .is_enabled = state.is_enabled,
+        .is_sensitive = state.is_sensitive,
+        .input_mode = static_cast<HTML::InputMode>(state.input_mode),
+        .cursor = state.cursor,
+        .anchor = state.anchor,
+        .text_before_cursor = Utf16String::adopt_raw(state.text_before_cursor),
+        .text_after_cursor = Utf16String::adopt_raw(state.text_after_cursor),
+    };
+}
+
 void Page::update_primary_selection()
 {
     if (!enable_primary_paste())
@@ -252,10 +296,15 @@ void Page::update_primary_selection()
 
 void Page::system_focus_changed()
 {
+    // The focus ring, the text caret, and selection highlight colors all depend on the window focus state, so every
+    // document the page hosts records again, which records the output that read the focus state again.
     for (auto const& navigable : hosted_navigables()) {
+        if (!client().has_focus())
+            navigable->release_held_scroll_key();
         auto document = navigable->active_document();
         if (!document)
             continue;
+        Layout::RustFFI::rust_dom_document_window_focus_changed(document.ptr(), client().has_focus(), navigable->is_local_root());
         auto window = document->window();
         if (!window)
             continue;
@@ -739,7 +788,7 @@ Optional<WebView::DictionaryLookup> Page::dictionary_lookup(Optional<DevicePixel
     } else {
         text = navigable->selected_text();
         if (auto document = navigable->active_document())
-            range = document->get_selection()->range();
+            range = static_cast<DOM::Range*>(DOM::RustFFI::rust_dom_document_selection_range(document.ptr()));
     }
     if (text.is_empty())
         return {};
@@ -1567,6 +1616,16 @@ void Page::accept_spelling_word(Utf16String const& word)
     web_page_accept_spelling_word(m_state, word.raw_identity());
 }
 
+void Page::set_spell_checking_available(bool available)
+{
+    web_page_set_editing_service_available(m_state, DOM::RustFFI::EDITING_SERVICE_SPELL_CHECKING, available);
+}
+
+void Page::set_writing_suggestions_available(bool available)
+{
+    web_page_set_editing_service_available(m_state, DOM::RustFFI::EDITING_SERVICE_WRITING_SUGGESTIONS, available);
+}
+
 void Page::forget_accepted_spelling_words()
 {
     web_page_forget_accepted_spelling_words(m_state);
@@ -1803,6 +1862,33 @@ void Page::set_media_context_menu_playback_rate(double playback_rate)
     web_page_set_media_context_menu_playback_rate(state(), playback_rate);
 }
 
+void Page::set_has_picture_in_picture_support(bool has_support)
+{
+    web_page_set_has_picture_in_picture_support(state(), has_support);
+}
+
+void Page::did_open_picture_in_picture_window(Gfx::IntSize window_size)
+{
+    web_page_did_open_picture_in_picture_window(state(), window_size);
+}
+
+void Page::picture_in_picture_window_did_resize(Gfx::IntSize window_size)
+{
+    web_page_picture_in_picture_window_did_resize(state(), window_size);
+}
+
+void Page::picture_in_picture_window_did_close(bool pause_video)
+{
+    web_page_picture_in_picture_window_did_close(state(), pause_video);
+}
+
+void Page::set_autoplay_settings(HTML::AutoplayPolicy policy, OrderedHashMap<String, HTML::AutoplayPolicy> const& site_policies)
+{
+    web_html_set_autoplay_policy(policy);
+    for (auto const& [site, site_policy] : site_policies)
+        web_html_add_autoplay_policy_of_site(Utf16String::from_utf8(site).raw_identity(), site_policy);
+}
+
 // The browser's controls over a Picture-in-Picture window keep the controls of the player that its page shows up while
 // they are hovered or pressed, as the player's own controls do.
 void Page::set_picture_in_picture_window_controls_in_use(bool in_use)
@@ -1836,23 +1922,10 @@ void Page::invalidate_user_style(RefreshRemovalRules refresh_removal_rules)
     if (!has_top_level_traversable())
         return;
 
-    // NB: The new user sheet is attached in place of the old one, which restyles the elements the rules of either
-    //     match. It is attached now, so a style read before the next style update sees it pending. Its rules
-    //     match in shadow trees as in the document, and the animations naming its @keyframes, which the document's
-    //     scope publishes, are planned again, so no element of a shadow tree restyles for it otherwise.
-    auto invalidate_document = [refresh_removal_rules](DOM::Document& document) {
-        document.invalidate_content_blocker_style_sheet();
-        if (refresh_removal_rules == RefreshRemovalRules::Yes)
-            document.refresh_content_blocker_removals();
-        CSS::StyleEngineFFI::rust_css_invalidate_user_style_sheets(&document);
-        if (document.style_computer_if_created())
-            CSS::StyleEngineFFI::rust_css_record_non_author_style_sheets(&document);
-    };
-
     // Each page invalidates the documents it hosts.
     for (auto const& navigable : hosted_navigables()) {
         if (auto document = navigable->active_document())
-            invalidate_document(*document);
+            DOM::RustFFI::rust_dom_document_user_style_changed(document.ptr(), refresh_removal_rules == RefreshRemovalRules::Yes);
     }
 }
 
@@ -1877,7 +1950,7 @@ void Page::invalidate_style_for_preference_change()
         //         without a rendering opportunity, as it would get none.
         if (m_is_never_rendered) {
             HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*document), [](auto& document) {
-                document.evaluate_media_queries_and_report_changes();
+                web_media_query_lists_evaluate_and_report_changes(document);
             }));
         }
     }
@@ -1957,11 +2030,10 @@ static_assert(sizeof(SearchedDocuments) == 2 * sizeof(void*));
 
 extern "C" {
 // Defined in Bindings/Rust/src/page/find_in_page.rs.
-GC::ForeignCell* web_page_find_in_page_create(Page*);
-FindInPageResultABI web_page_find_in_page_find(GC::ForeignCell const*, FindInPageQueryABI const*);
-FindInPageResultABI web_page_find_in_page_continue(GC::ForeignCell const*, Page::FindInPageStep);
-void web_page_find_in_page_dim(GC::ForeignCell const*, DOM::Document const*, Page::FindInPageDim*);
-void web_page_find_in_page_stop_dimming(GC::ForeignCell const*);
+FindInPageResultABI web_page_find_in_page_find(GC::ForeignCell&, FindInPageQueryABI const*);
+FindInPageResultABI web_page_find_in_page_continue(GC::ForeignCell&, Page::FindInPageStep);
+void web_page_find_in_page_dim(GC::ForeignCell&, DOM::Document const*, Page::FindInPageDim*);
+void web_page_find_in_page_stop_dimming(GC::ForeignCell&);
 
 // Called by Bindings/Rust/src/page/find_in_page.rs.
 void web_page_documents_to_search(Page&, SearchedDocuments*, void* context, void (*append)(void*, DOM::Document*));
@@ -1997,36 +2069,32 @@ Page::FindInPageResult Page::find_in_page(FindInPageQuery const& query)
 {
     if (!has_local_traversable())
         return {};
-    if (!m_find_in_page_session)
-        m_find_in_page_session = web_page_find_in_page_create(this);
     FindInPageQueryABI query_abi {
         .string = query.string.raw_identity(),
         .is_case_sensitive = query.case_sensitivity == CaseSensitivity::CaseSensitive,
         .highlights_all_matches = query.highlight_all_matches,
         .dims_page = query.dim_page,
     };
-    return from_abi(web_page_find_in_page_find(m_find_in_page_session.ptr(), &query_abi));
+    return from_abi(web_page_find_in_page_find(m_state, &query_abi));
 }
 
 Page::FindInPageResult Page::continue_find_in_page(FindInPageStep step)
 {
-    if (!m_find_in_page_session || (step != FindInPageStep::End && !has_local_traversable()))
+    if (step != FindInPageStep::End && !has_local_traversable())
         return {};
-    return from_abi(web_page_find_in_page_continue(m_find_in_page_session.ptr(), step));
+    return from_abi(web_page_find_in_page_continue(m_state, step));
 }
 
 Page::FindInPageDim Page::find_in_page_dim(DOM::Document const& document) const
 {
     FindInPageDim dim;
-    if (m_find_in_page_session)
-        web_page_find_in_page_dim(m_find_in_page_session.ptr(), &document, &dim);
+    web_page_find_in_page_dim(m_state, &document, &dim);
     return dim;
 }
 
 void Page::stop_dimming_for_find_in_page()
 {
-    if (m_find_in_page_session)
-        web_page_find_in_page_stop_dimming(m_find_in_page_session.ptr());
+    web_page_find_in_page_stop_dimming(m_state);
 }
 
 Optional<HTML::CrossProcessId> Page::fullscreen_container(HTML::NavigableContainer& container, Fullscreen::RequestType request_type)
@@ -2133,11 +2201,14 @@ void web_page_hosted_navigables(Page const&, void* navigables, void (*on_navigab
 u64 web_page_client_id(PageClient const&);
 void web_page_client_allocate_cross_process_id(PageClient&, HTML::CrossProcessId&);
 double web_page_client_device_pixels_per_css_pixel(PageClient const&);
+u64 web_page_client_audio_context_playback_group(PageClient&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
 void web_page_client_page_did_report_worker_exception(PageClient&, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
 u8 web_page_preferred_color_scheme(Page const&);
 bool web_page_client_is_headless(PageClient const&);
+bool web_page_client_has_active_devtools_client(PageClient const&);
+void web_page_client_page_did_update_indexed_database(PageClient&, ReadonlyBytes update);
 void web_page_client_page_did_change_favicon(PageClient&, DOM::Document const&, URL::FFI::RustUrl const*, Gfx::DecodedImageFrame const*, HTML::FaviconChangeCause);
 void web_page_client_page_did_close_shared_worker(PageClient&);
 void web_page_client_page_did_consume_user_activation(PageClient&, HTML::UserActivationConsumption);
@@ -2151,6 +2222,8 @@ void web_page_client_disconnect_virtual_gamepad(PageClient&, Gamepad::GamepadHan
 void web_page_client_virtual_gamepad_received_rumble_effects(PageClient&, Gamepad::GamepadHandle, void* context, void (*receive)(void* context, ReadonlySpan<Gamepad::ReceivedDualRumbleEffect>, ReadonlySpan<Gamepad::ReceivedTriggerRumbleEffect>));
 void web_page_client_received_message_from_web_ui(PageClient&, FlatPtr name, void* context, WebDriver::JSONCloneSteps);
 void web_page_client_request_fullscreen(PageClient&, FullscreenClientRequest, HTML::CrossProcessId const*, Fullscreen::RequestType);
+void web_page_client_page_did_exit_picture_in_picture(PageClient&);
+void web_page_client_page_did_change_picture_in_picture_video_size(PageClient&, Gfx::IntSize const&);
 void web_page_client_request_geolocation(PageClient&, GeolocationClientRequest, u64 id, DOM::Document&);
 void web_page_client_request_spell_check(PageClient&, FlatPtr text, GC::Cell& request, void (*on_answer)(GC::Cell*, ReadonlySpan<SpellingError>));
 void web_page_client_request_writing_suggestion(PageClient&, FlatPtr text, u32 caret_offset, GC::Cell& request, void (*on_answer)(GC::Cell*, SuggestionABI const*));
@@ -2256,6 +2329,11 @@ double web_page_client_device_pixels_per_css_pixel(PageClient const& page_client
     return page_client.device_pixels_per_css_pixel();
 }
 
+u64 web_page_client_audio_context_playback_group(PageClient& page_client)
+{
+    return page_client.audio_context_playback_group().value();
+}
+
 double web_page_client_maximum_frames_per_second(PageClient const& page_client)
 {
     return page_client.maximum_frames_per_second();
@@ -2279,6 +2357,16 @@ u8 web_page_preferred_color_scheme(Page const& page)
 bool web_page_client_is_headless(PageClient const& page_client)
 {
     return page_client.is_headless();
+}
+
+bool web_page_client_has_active_devtools_client(PageClient const& page_client)
+{
+    return page_client.has_active_devtools_client();
+}
+
+void web_page_client_page_did_update_indexed_database(PageClient& page_client, ReadonlyBytes update)
+{
+    page_client.page_did_update_indexed_database(MUST(String::from_utf8(update)));
 }
 
 void web_page_client_page_did_change_favicon(PageClient& page_client, DOM::Document const& document, URL::FFI::RustUrl const* rust_url, Gfx::DecodedImageFrame const* frame, HTML::FaviconChangeCause cause)
@@ -2356,6 +2444,16 @@ void web_page_client_received_message_from_web_ui(PageClient& page_client, FlatP
     }
 
     page_client.received_message_from_web_ui(Utf16String::from_raw(name), data.release_value());
+}
+
+void web_page_client_page_did_exit_picture_in_picture(PageClient& page_client)
+{
+    page_client.page_did_exit_picture_in_picture();
+}
+
+void web_page_client_page_did_change_picture_in_picture_video_size(PageClient& page_client, Gfx::IntSize const& video_size)
+{
+    page_client.page_did_change_picture_in_picture_video_size(video_size);
 }
 
 void web_page_client_request_fullscreen(PageClient& page_client, FullscreenClientRequest request, HTML::CrossProcessId const* navigable_id, Fullscreen::RequestType request_type)

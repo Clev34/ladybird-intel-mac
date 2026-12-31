@@ -9,7 +9,6 @@
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -38,7 +37,7 @@ extern "C" {
 
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*));
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void (*steps)(void*));
 void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
@@ -85,7 +84,6 @@ void web_bindings_document_set_print_when_loaded(DOM::Document*);
 HTML::Window* web_bindings_document_window(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
 bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document*);
-DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document*, GC::Cell*, void (*steps)(GC::Cell*, bool visible));
 bool web_bindings_document_has_been_destroyed(DOM::Document*);
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document*);
 HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const*);
@@ -206,15 +204,6 @@ bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable
     return document->is_fully_active_descendant_of_a_top_level_traversable_with_user_attention();
 }
 
-DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document* document, GC::Cell* cell, void (*steps)(GC::Cell*, bool visible))
-{
-    auto observer = DOM::DocumentObserver::create(*document);
-    observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, HTML::VisibilityState state) {
-        steps(cell.ptr(), state == HTML::VisibilityState::Visible);
-    }));
-    return observer.ptr();
-}
-
 bool web_bindings_document_has_been_destroyed(DOM::Document* document)
 {
     return document->has_been_destroyed();
@@ -290,7 +279,7 @@ void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*))
     }));
 }
 
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*))
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void (*steps)(void*))
 {
     // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
     auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {

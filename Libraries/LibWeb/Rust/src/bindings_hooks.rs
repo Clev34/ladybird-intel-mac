@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use ak::Utf16String;
 use liburl_rust::Url;
 
+use crate::animations::host_effects::AnimationHooks;
 use crate::css::style::sheet_imports::StyleSheetImport;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::dom::dispatch::EventHooks;
@@ -27,6 +28,7 @@ use crate::dom::promise::PromiseHooks;
 use crate::dom::scroll_hooks::ScrollHooks;
 use crate::html::close_watcher::CloseWatcherScriptOps;
 use crate::html::custom_element_registry::CustomElementHooks;
+use crate::html::document_lifecycle::DocumentLifecycleHooks;
 use crate::html::file_input::FileListOps;
 use crate::html::form_submission::EntryListOps;
 use crate::html::image_hooks::ImageHooks;
@@ -142,9 +144,13 @@ pub(crate) fn microtask_hooks(_main_thread: &mut MainThread<'_>) -> &'static Mic
 }
 
 pub struct BindingsHooks {
+    pub animations: AnimationHooks,
     pub clipboard: ClipboardHooks,
     pub close_watchers: CloseWatcherScriptOps,
     pub custom_elements: CustomElementHooks,
+    /// Discards the fetches that the speculative HTML parser of the document started.
+    pub discard_speculative_preloads: fn(document: &NodeCell),
+    pub document_lifecycle: DocumentLifecycleHooks,
     pub embedded_content: EmbeddedContentHooks,
     pub events: EventHooks,
     /// Fetches the style sheet that the import, which holds the document, imports into the style sheet, and answers
@@ -170,6 +176,8 @@ pub struct BindingsHooks {
     pub scripts: ScriptHooks,
     pub scrolling: ScrollHooks,
     pub security: SecurityHooks,
+    /// Lets go of the responses that the requests of the document share while it loads, as its load has ended.
+    pub stop_sharing_responses: fn(document: &NodeCell),
     pub windows: WindowHooks,
 }
 

@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use super::RelationalArrivalKeys;
 use super::boundary::StyleChange;
-use super::bridge::FfiStateFact;
 use super::document_style::is_in_style_stabilization_epoch;
 use super::engine_calls::with_engine;
 use super::host_atoms;
@@ -42,7 +41,7 @@ use crate::dom::node_core::{
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::directionality::has_auto_directionality;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
@@ -270,7 +269,7 @@ pub(super) fn set(node: NodeRef, flag: u8, value: bool) {
     node.cpp_flags().set(flag, value);
 }
 
-pub(super) fn has_associated_animations(element: NodeRef) -> bool {
+pub(crate) fn has_associated_animations(element: NodeRef) -> bool {
     element
         .element_animations()
         .is_some_and(|animations| !animations.associated().is_empty())
@@ -1030,17 +1029,6 @@ pub(crate) fn record_element_input_changed(
     }
 }
 
-/// Records that `element` took the value `new_value` of the state `fact`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_state_changed(
-    element: EntryNode<'_>,
-    fact: FfiStateFact,
-    new_value: bool,
-) {
-    let (_, element) = element.enter();
-    super::dom_inputs::record_element_state_changed(element, fact, new_value);
-}
-
 /// Whether a state that `element`, which waits to arrive, takes may release the children waiting with it.
 pub(crate) fn waiting_element_state_change_matters(element: NodeRef) -> bool {
     let Some(host) = tracking_host(&element) else {
@@ -1062,9 +1050,7 @@ pub(super) fn record_shadow_host_connected(host: &DocumentHost, shadow_host: Nod
 
 /// An animated element keeps its style while hidden, so it cannot wait to arrive itself, and an animation can hold a
 /// display:none element visible, revealing whatever waited to arrive below it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_associated_with_animation(element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
+pub(crate) fn record_element_associated_with_animation(main_thread: &MainThread<'_>, element: NodeRef) {
     let Some(host) = tracking_host(&element) else {
         return;
     };
@@ -1076,7 +1062,7 @@ pub extern "C" fn style_engine_record_element_associated_with_animation(element:
     }
     // NB: A list item without animations may hold no style for its ::marker, which the animation applies to.
     if has_marker_animation(element) {
-        record_published_style_to_recompute(&main_thread, element);
+        record_published_style_to_recompute(main_thread, element);
     }
 }
 

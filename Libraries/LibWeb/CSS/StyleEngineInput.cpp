@@ -6,9 +6,7 @@
  */
 
 #include <LibFetch/Loader/LoaderConfig.h>
-#include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/AbstractElement.h>
@@ -30,20 +28,6 @@ namespace Web::CSS {
 
 static constexpr StyleNodeID no_style_node;
 
-static StyleEngine* style_engine_for(DOM::Node& node)
-{
-    if (!node.is_connected() || !node.document().style_engine_tracks_tree())
-        return nullptr;
-    return &node.document().style_computer().style_engine();
-}
-
-// The engine a fact of the element is recorded into, once the element has taken its style node identity.
-static StyleEngine* style_engine_for_identified(DOM::Element& element)
-{
-    auto* style_engine = style_engine_for(element);
-    return style_engine && element.style_node_id() != no_style_node ? style_engine : nullptr;
-}
-
 // The document's identity, minted before anything connects under it.
 //
 // The document is not an element and gets no style, but it is the parent the document element's place in the DOM
@@ -58,12 +42,6 @@ void record_document_tree_tracked(DOM::Document& document)
     StyleEngineFFI::style_engine_mark_relation_only_style_node(style_engine.host(), document.style_node_id());
     // The viewport's row answers by the document's name, which the document's identity carries.
     StyleEngineFFI::style_engine_set_element_unique_node_id(style_engine.host(), document.style_node_id(), static_cast<u64>(document.unique_id().value()));
-}
-
-Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Element& element)
-{
-    auto* style_engine = style_engine_for_identified(element);
-    return style_engine ? style_engine->host() : nullptr;
 }
 
 static DOM::Document& document_of(DOM::Node const* document)
@@ -93,26 +71,16 @@ void const* StyleEngineFFI::web_css_style_engine_host(DOM::Node const* document)
     return document_of(document).style_computer().style_engine().host();
 }
 
-void StyleEngineFFI::web_css_lend_media_environment(DOM::Node const* document_node, MediaEnvironmentReaders readers, void* context, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment))
+void StyleEngineFFI::web_css_enter_style_stabilization_epoch(DOM::Node const*)
 {
-    auto& document = document_of(document_node);
-    MediaEnvironmentSnapshot environment { document };
-    call(context, environment.ffi_environment(readers == MediaEnvironmentReaders::MediaRules ? &document.steady_viewport_for_media_rules() : &document.steady_viewport_for_media_query_lists()));
+    HTML::ForbidScript::begin(HTML::main_thread_event_loop());
+    HTML::main_thread_event_loop().defer_microtask_checkpoints();
 }
 
-void StyleEngineFFI::web_css_note_matching_dark_color_scheme_query(DOM::Node const* document)
+void StyleEngineFFI::web_css_leave_style_stabilization_epoch(DOM::Node const*)
 {
-    document_of(document).did_match_dark_color_scheme_query();
-}
-
-void StyleEngineFFI::web_css_enter_style_stabilization_epoch(DOM::Node const* document)
-{
-    document_of(document).did_enter_style_stabilization_epoch();
-}
-
-void StyleEngineFFI::web_css_leave_style_stabilization_epoch(DOM::Node const* document)
-{
-    document_of(document).did_leave_style_stabilization_epoch();
+    HTML::main_thread_event_loop().resume_microtask_checkpoints();
+    HTML::ForbidScript::end(HTML::main_thread_event_loop());
 }
 
 bool StyleEngineFFI::web_css_streams_rule_writes(DOM::Node const* document_node)
@@ -126,7 +94,6 @@ void StyleEngineFFI::web_css_for_each_user_style_source(DOM::Node const* documen
     auto& document = document_of(document_node);
     if (auto user_style = document.page().user_style(); user_style.has_value())
         callback(context, FfiUserStyleSource::UserStyleSheet, Utf16String { *user_style }.into_raw());
-    callback(context, FfiUserStyleSource::ContentBlockerStyleSheet, Utf16String { document.content_blocker_style_sheet() }.into_raw());
     if (document.is_decoded_svg())
         return;
     auto const& origin = document.origin();
@@ -227,10 +194,8 @@ void StyleEngineFFI::web_css_apply_document_style_invalidation(DOM::Node const* 
     auto const repaint = rust_repaint_after_style_change(packed_invalidation);
     if (repaint.cursor_changed)
         document.set_cursor_may_be_stale();
-    if (repaint.background_visibility_changed) {
-        if (auto navigable = document.navigable())
-            navigable->invalidate_cached_background_darkness();
-    }
+    if (repaint.background_visibility_changed)
+        document.forget_page_darkness();
     if (repaint.display_lists == DisplayListInvalidation::No)
         return;
     if (repaint.display_lists == DisplayListInvalidation::PaintCommandsAndHitTestList)

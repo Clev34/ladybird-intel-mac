@@ -35,6 +35,7 @@ use crate::dom::document::{
     is_running_update_layout, lay_out_skipped_contents_for_read, layout_is_up_to_date, update_layout,
     update_layout_if_needed_for_node, update_layout_that_sizes_viewport_of,
 };
+use crate::dom::element::set_inline_style_property;
 use crate::dom::element_visibility::nodes_touched_by_range;
 use crate::dom::event_target::{EventTargetCell, EventTargetMember, EventTargetRef};
 use crate::dom::hooks;
@@ -475,6 +476,8 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
                     return paintable_geometry::page_scrollable_overflow_rect(rows, scrolling_slot)
                         .map(|rect| unscaled(size_of(rect) + beside, effective_zoom(rows, slot)));
                 }
+                // NB: The scrolling area of a table is that of its wrapper box, which contains its captions.
+                let slot = principal_box(rows, slot);
                 paintable_geometry::page_scrollable_overflow_rect(rows, slot)
                     .map(|rect| unscaled(size_of(rect), effective_zoom(rows, slot)))
             });
@@ -543,6 +546,9 @@ fn client_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
     };
 
     host.read_rows(forced_read(), false, |rows| {
+        // NB: The CSS layout box of a table is its wrapper box, which has the borders of the table inside it.
+        let slot = principal_box(rows, slot);
+
         // 1. If the element has no associated CSS layout box or if the CSS layout box is inline, return zero.
         if rows.node(slot).is_none_or(|row| row.is_fragmented_inline()) || !rows.paintable_row_is_populated(slot) {
             return 0;
@@ -1647,7 +1653,7 @@ pub enum ResizerPointerEvent {
 /// A resize of an element by the resizer of its box, which follows the pointer from where it was pressed.
 /// https://drafts.csswg.org/css-ui#resize
 pub(crate) struct ResizeAction {
-    element: crate::editing::document_editing::WeakNode,
+    element: crate::dom::weak_node::WeakNode,
     pointer_down_origin: CssPixelPoint,
     last_delta: CssPixelPoint,
     initial_border_box_size: crate::layout::used_values::FfiCssPixelSize,
@@ -1709,7 +1715,7 @@ pub fn resizer_pointer_event(
                 })
                 .map_or_else(Default::default, Into::into);
             ResizeAction {
-                element: crate::editing::document_editing::WeakNode::new(element),
+                element: crate::dom::weak_node::WeakNode::new(element),
                 pointer_down_origin: position,
                 last_delta: CssPixelPoint::default(),
                 initial_border_box_size,
@@ -1782,7 +1788,7 @@ fn resize_element(
             continue;
         }
         let value = format!("{}px", length.round().to_int().max(0));
-        hooks::set_inline_style_property(
+        set_inline_style_property(
             main_thread,
             element,
             property,

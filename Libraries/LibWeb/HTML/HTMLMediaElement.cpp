@@ -6,35 +6,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentObserver.h>
-#include <LibWeb/DOM/Event.h>
-#include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
-#include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
-#include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLTrackElement.h>
-#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/MediaSourceExtensions/MediaSource.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/StorageAPI/StorageKey.h>
-#include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/HTML/CORSSettingAttribute.h>
 
 namespace Web::HTML {
@@ -50,20 +34,7 @@ static bool has_media_flag(HTMLMediaElement const& element, u32 flag)
     return media_core(element).flags & flag;
 }
 
-static void update_media_pending_activity(HTMLMediaElement&);
-static bool is_media_allowed_to_play(HTMLMediaElement const&);
 static void upon_has_ended_playback_possibly_changed(HTMLMediaElement&);
-
-static bool has_playback_manager(HTMLMediaElement const& element)
-{
-    return media_core(element).playback_manager.playback_manager() != nullptr;
-}
-
-static MediaClient::RemotePlaybackManager playback_manager_of(HTMLMediaElement const& element)
-{
-    VERIFY(has_playback_manager(element));
-    return MediaClient::RemotePlaybackManager { *media_core(element).playback_manager.playback_manager() };
-}
 
 bool is_media_fetching(HTMLMediaElement const& element)
 {
@@ -80,36 +51,15 @@ MediaReadyState media_ready_state(HTMLMediaElement const& element)
     return static_cast<MediaReadyState>(media_core(element).ready_state);
 }
 
-// https://html.spec.whatwg.org/multipage/media.html#blocked-media-element
-bool is_media_blocked(HTMLMediaElement const& element)
-{
-    return media_ready_state(element) <= MediaReadyState::HaveCurrentData;
-}
-
 Task::Source media_element_event_task_source(HTMLMediaElement const& element)
 {
-    return media_core(element).event_task_source->source;
+    return static_cast<Task::Source>(media_core(element).event_task_source);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#attr-media-crossorigin
 CORSSettingAttribute media_cors_setting(HTMLMediaElement const& element)
 {
     return cors_setting_attribute_from_keyword(element.get_attribute_ns({}, AttributeNames::crossorigin).map([](auto const& value) { return value.utf16_view(); }));
-}
-
-static void run_creation_steps(HTMLMediaElement& element)
-{
-    auto& core = media_core(element);
-    core.document_observer = DOM::DocumentObserver::create(element.document());
-    core.document_observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
-        DOM::RustFFI::rust_html_media_document_became_inactive(&self);
-    }));
-    core.document_observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
-        DOM::RustFFI::rust_html_media_document_became_active(&self);
-    }));
-    core.document_observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self, VisibilityState) {
-        DOM::RustFFI::rust_html_media_document_visibility_changed(&self);
-    }));
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
@@ -129,86 +79,32 @@ void queue_a_media_element_task(HTMLMediaElement& element, GC::Ref<GC::Function<
     main_thread_event_loop().task_queue().add(Task::create_following_element(media_element_event_task_source(element), element, task_steps, retention));
 }
 
-static void run_adopting_steps(HTMLMediaElement& element, DOM::Document& old_document)
-{
-    auto& document = element.document();
-
-    // NB: The element's relevant global follows its node document, so the old document's global stops keeping it alive.
-    set_has_pending_activity(old_document.relevant_settings_object(), element, false);
-
-    // NB: The became-inactive transition synthesized when moving into a document that is not fully active stops any
-    //     in-flight fetch, and the became-active transition synthesized when moving back into a fully active document
-    //     resumes it. Without the former, the latter would find a fetch controller that is still live and start a
-    //     second fetch on top of it.
-    media_core(element).document_observer->retarget_for_adoption(document);
-
-    // The element's sound plays for the page of the document it is in, without restarting its playback.
-    if (has_playback_manager(element) && &old_document.page() != &document.page())
-        document.page().client().rebind_media_playback_manager(playback_manager_of(element));
-}
-
-bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argument)
+void run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argument)
 {
     using Step = DOM::RustFFI::MediaStep;
     auto& self = as<HTMLMediaElement>(*node);
     switch (step) {
-    case Step::IsAllowedToPlay:
-        return is_media_allowed_to_play(self);
-    case Step::NodeDocumentAllowsAutoplay:
-        return !has_flag(self.document().active_sandboxing_flag_set(), SandboxingFlagSet::SandboxedAutomaticFeatures)
-            && self.document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::Autoplay);
-    case Step::UpdatePendingActivity:
-        update_media_pending_activity(self);
-        return false;
-    case Step::InvalidateStyleAfterPausedChange:
-        CSS::Invalidation::invalidate_style_after_media_paused_state_change(self, argument != 0);
-        return false;
-    case Step::InvalidateStyleAfterSeekingChange:
-        CSS::Invalidation::invalidate_style_after_media_seeking_state_change(self, argument != 0);
-        return false;
-    case Step::InvalidateStyleAfterMutedChange:
-        CSS::Invalidation::invalidate_style_after_media_muted_state_change(self, argument != 0);
-        return false;
-    case Step::InvalidateStyleAfterReadyStateChange:
-        CSS::Invalidation::invalidate_style_after_media_ready_state_change(self, argument != 0);
-        return false;
     case Step::UponHasEndedPlaybackPossiblyChanged:
         upon_has_ended_playback_possibly_changed(self);
-        return false;
+        return;
     case Step::RemovePendingTasks:
         main_thread_event_loop().task_queue().remove_tasks_matching([&](auto& task) {
             return task.source() == media_element_event_task_source(self);
         });
-        return false;
+        return;
     case Step::CreatePlaybackManager: {
         auto mode = argument != 0 ? MediaClient::PlaybackMode::Live : MediaClient::PlaybackMode::Default;
         DOM::RustFFI::rust_html_media_adopt_playback_manager(&media_core(self), self.document().page().client().create_media_playback_manager(mode).leak());
-        return false;
+        return;
     }
-    case Step::NodeDocumentIsCompletelyLoaded:
-        return self.document().readiness() == DocumentReadyState::Complete;
     case Step::PictureInPicturePlayerControlsVisibilityChanged:
         self.document().page().client().page_did_change_picture_in_picture_player_controls_visibility(argument != 0);
-        return false;
+        return;
     case Step::RequestFrame:
         self.document().page().client().request_frame();
-        return false;
-    case Step::VideoSizeDidChange: {
-        auto& video = as<HTMLVideoElement>(self);
-        self.document().page().picture_in_picture_controller().video_size_did_change(video, natural_video_media_size(video)->to_type<int>());
-        return false;
-    }
-    case Step::ExitPictureInPicture:
-        self.document().page().picture_in_picture_controller().enqueue_exit(self.document(), nullptr);
-        return false;
+        return;
     }
     VERIFY_NOT_REACHED();
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-pause
-void pause_media(HTMLMediaElement& element)
-{
-    DOM::RustFFI::rust_html_media_pause(&element);
 }
 
 Optional<URL::URL> media_fetched_url(HTMLMediaElement const& element)
@@ -227,20 +123,6 @@ bool media_data_is_cors_cross_origin(HTMLMediaElement const& element)
 {
     // NB: Media data from a MediaSource or a MediaStream is provided by the page itself.
     return has_media_flag(element, DOM::RustFFI::MEDIA_DATA_IS_CORS_CROSS_ORIGIN);
-}
-
-static void update_media_pending_activity(HTMLMediaElement& element)
-{
-    set_has_pending_activity(element.document().relevant_settings_object(), element, DOM::RustFFI::rust_html_media_should_be_kept_alive(&element));
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#allowed-to-play
-static bool is_media_allowed_to_play(HTMLMediaElement const& element)
-{
-    // A media element is said to be allowed to play if the user agent and the system allow media playback in the
-    // current context.
-    auto is_audible = DOM::RustFFI::rust_html_media_effective_media_volume(&element) == 0.0 ? IsAudible::No : IsAudible::Yes;
-    return system_allows_media_playback(element.document(), is_audible);
 }
 
 static void upon_has_ended_playback_possibly_changed(HTMLMediaElement& element)
@@ -271,25 +153,6 @@ void web_html_media_element_queue_task(HTMLMediaElement& element, Task::Retentio
         retention);
 }
 
-extern "C" {
-Fetch::Infrastructure::FetchController* web_html_media_element_fetch(DOM::Node&, Fetch::Infrastructure::Request*, u64 first_byte, u32 fetch_generation);
-
-// Defined in Bindings/Rust/src/html/html_media_element.rs.
-void web_rust_html_media_element_process_response(DOM::Node*, Fetch::Infrastructure::ResponseView*, u64 first_byte, u32 fetch_generation);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-Fetch::Infrastructure::FetchController* web_html_media_element_fetch(DOM::Node& element, Fetch::Infrastructure::Request* request, u64 first_byte, u32 fetch_generation)
-{
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
-    fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Weak { element }, first_byte, fetch_generation), [](auto& weak_element, auto& first_byte, auto& fetch_generation, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
-        if (weak_element)
-            web_rust_html_media_element_process_response(weak_element.ptr().ptr(), response.ptr(), first_byte, fetch_generation);
-    });
-
-    return Fetch::Fetching::fetch(HTML::relevant_settings_object(element), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input))).ptr();
-}
-
 }
 
 namespace Web::DOM::RustFFI {
@@ -302,14 +165,13 @@ Compositor::CompositorConnection const* web_html_media_element_compositor_connec
     return element->document().page().compositor_host().compositor_connection();
 }
 
-void web_html_media_element_creation_steps(Node* element)
-{
-    HTML::run_creation_steps(as<HTML::HTMLMediaElement>(*element));
-}
-
 void web_html_media_element_adopting_steps(Node* element, Node* old_document)
 {
-    HTML::run_adopting_steps(as<HTML::HTMLMediaElement>(*element), as<Document>(*old_document));
+    // The element's sound plays for the page of the document it is in, without restarting its playback.
+    auto& page = element->document().page();
+    auto* playback_manager = rust_html_media_core(element)->playback_manager.playback_manager();
+    if (playback_manager && &as<Document>(*old_document).page() != &page)
+        page.client().rebind_media_playback_manager(MediaClient::RemotePlaybackManager { *playback_manager });
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource

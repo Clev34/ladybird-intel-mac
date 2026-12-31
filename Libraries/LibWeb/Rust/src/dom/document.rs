@@ -30,6 +30,7 @@ use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::url::{ExcludeFragment, UrlInput, UrlRef};
 use liburl_rust::{FfiOrigin, RustUrl, Url};
 use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use smallvec::SmallVec;
 
@@ -39,6 +40,7 @@ use super::bindings::main_thread_and_node;
 use super::clone::CloneError;
 use super::clone::Cloning;
 use super::clone::clone_a_node;
+use super::content_blocker;
 use super::cssom_view::document_element;
 use super::cssom_view::forced_read;
 use super::cssom_view::layout_node;
@@ -81,7 +83,6 @@ use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states::link_href;
 use crate::css::scroll_state::snapshot_post_layout_state;
 use crate::css::style::arrival_walk::has_pending_list_box_updates;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::document_style::begin_style_stabilization_epoch;
 use crate::css::style::document_style::end_style_stabilization_epoch;
 use crate::css::style::document_style::has_dirty_style_attributes;
@@ -90,6 +91,7 @@ use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::engine_calls::has_size_containers_needing_evaluation_after_layout;
 use crate::css::style::engine_calls::may_have_styles_decided_by_size_containers;
 use crate::css::style::engine_calls::pending_layout_may_change_styles;
+use crate::css::style::input_types::StateFact;
 use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::sheet_input::host_of;
@@ -99,6 +101,7 @@ use crate::css::style::style_update::can_keep_style_for_geometry_read;
 use crate::css::style::style_update::drain_flown_style_update;
 use crate::css::style::style_update::update_style;
 use crate::css::style::transaction;
+use crate::dom::range::RangeCell;
 use crate::domurl;
 use crate::encoding_detection::get_an_encoding;
 use crate::html::body::body_element;
@@ -140,6 +143,7 @@ use crate::namespace;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
+use crate::selection::core::selection_range_of;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 use crate::svg::referrers;
@@ -154,7 +158,6 @@ unsafe extern "C" {
         url: &RustUrl,
     ) -> RawNullableNodeRef;
     fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
-    fn web_dom_document_shared_element_data_cache(document: NonNull<NodeCell>) -> *mut core::ffi::c_void;
     fn web_dom_document_layout_state(document: RawNodeRef, state: &mut DocumentLayoutState);
     fn web_dom_document_pending_work(document: RawNodeRef, work: &mut DocumentPendingWork);
     fn web_dom_document_layout_step(document: RawNodeRef, step: DocumentLayoutStep) -> bool;
@@ -165,20 +168,26 @@ unsafe extern "C" {
     );
     /// Returns a Platform::Timer that releases the held parser start of `document`, or null in test mode.
     fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
-    fn web_dom_document_current_high_resolution_time(document: RawNodeRef) -> f64;
+    fn web_dom_document_relative_high_resolution_time(document: RawNodeRef, time: f64) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
 }
 
 /// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
 pub(crate) fn current_high_resolution_time(document: NodeRef) -> f64 {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_current_high_resolution_time(document) }
+    relative_high_resolution_time(document, unsafe_shared_current_time())
 }
 
-/// The initial attribute lists a document keeps for its elements to share.
-pub(crate) fn shared_element_data_cache(document: NodeRef) -> *mut core::ffi::c_void {
-    // SAFETY: The document is live. The caller must not keep the pointer across script or an event loop turn.
-    unsafe { web_dom_document_shared_element_data_cache(document.cell().into()) }
+/// https://w3c.github.io/hr-time/#dfn-relative-high-resolution-time
+pub(crate) fn relative_high_resolution_time(document: NodeRef, time: f64) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_relative_high_resolution_time(document, time) }
+}
+
+/// Lets the event loop observe intersections in the layout in flight of `document`, if any, ahead of what asks about
+/// its boxes, which takes a frame in flight in.
+pub(crate) fn observe_intersections_in_layout_in_flight_of(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_layout_step(document, DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight) };
 }
 
 pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
@@ -564,6 +573,13 @@ pub(crate) fn serialized_document_url(document: NodeRef) -> ak::Utf16String {
     ak::Utf16String::from_ascii(document.document_core().url.get().as_str().as_bytes())
 }
 
+/// The range of the selection of `document`, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_selection_range(document: EntryNode<'_>) -> *mut RangeCell {
+    let (_, document) = document.enter();
+    selection_range_of(document).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
 /// The URL of `document`, lent until the document changes it.
 /// https://dom.spec.whatwg.org/#concept-document-url
 #[unsafe(no_mangle)]
@@ -691,6 +707,11 @@ pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, u
             &RustUrl::from_url(&new_document_url),
         );
     };
+    if content_blocker::has_cosmetic_rules() && old_document_url.serialized_host() != new_document_url.serialized_host()
+    {
+        content_blocker::forget_style_sheet(document);
+        document_origin_changed(document);
+    }
 
     // 2. Respond to base URL changes given document.
     respond_to_base_url_changes(main_thread, document, &old_document_url, &old_base_url);
@@ -799,7 +820,7 @@ fn record_changed_local_links(
         };
         let is_local_link = is_local_link(new_target_url.as_ref(), new_document_url);
         if was_local_link != is_local_link {
-            record_element_state_changed(node, FfiStateFact::LocalLink, is_local_link);
+            record_element_state_changed(node, StateFact::LocalLink, is_local_link);
         }
     }
 }
@@ -1085,9 +1106,7 @@ fn is_render_blocked(document: NodeRef) -> bool {
     //       Other browsers are willing to wait longer, but let's start with 30 seconds.
     const MAX_TIME_TO_BLOCK_RENDERING_IN_MS: f64 = 30000.0;
 
-    // SAFETY: The document is live.
-    let now = unsafe { web_dom_document_current_high_resolution_time(document) };
-    if now > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
+    if current_high_resolution_time(document) > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
         return false;
     }
 
@@ -1211,23 +1230,23 @@ pub extern "C" fn rust_dom_document_set_node_navigable(document: EntryNode<'_>, 
     let (main_thread, document) = document.enter();
     let navigable = Option::<NavigableRef>::from(navigable).and_then(NavigableRef::as_local);
     let previous_navigable = node_navigable(document);
-    if previous_navigable == navigable {
-        return;
+    if previous_navigable != navigable {
+        let core = document.document_core();
+        core.node_navigable().set(&main_thread, navigable);
+        if navigable.is_some() {
+            core.navigable_awaiting_activation().set(&main_thread, None);
+        }
+        invalidate_full_activity();
+        // SAFETY: The document and the navigables are live.
+        unsafe {
+            web_dom_document_node_navigable_changed(
+                document,
+                previous_navigable.map(|navigable| *navigable).into(),
+                navigable.map(|navigable| *navigable).into(),
+            );
+        };
     }
-    let core = document.document_core();
-    core.node_navigable().set(&main_thread, navigable);
-    if navigable.is_some() {
-        core.navigable_awaiting_activation().set(&main_thread, None);
-    }
-    invalidate_full_activity();
-    // SAFETY: The document and the navigables are live.
-    unsafe {
-        web_dom_document_node_navigable_changed(
-            document,
-            previous_navigable.map(|navigable| *navigable).into(),
-            navigable.map(|navigable| *navigable).into(),
-        );
-    };
+    content_blocker::refresh_removals(document);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
@@ -1594,7 +1613,6 @@ pub enum DocumentLayoutStep {
     NoteStyleReadBetweenRenderingUpdates,
     EnsureStyleEngineTracksTree,
     PrepareElementsForStyleComputation,
-    EvaluateMediaRules,
     DidDrainStyleUpdateBesideRenderingUpdate,
     /// Answers whether a read of an element's style wanted any, which may be there by now.
     RequestFontFacesWantedByStyleRead,

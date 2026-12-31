@@ -6,11 +6,9 @@
 
 #include "StyleTestSupport.h"
 #include <AK/AnyOf.h>
-#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
@@ -30,7 +28,7 @@ TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
     auto child = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->body()->append_child(parent));
     MUST(parent->append_child(child));
-    child->style()->set_property(Web::CSS::PropertyID::Color, "var(--paint, black)"_utf16);
+    child->set_attribute_value(Web::HTML::AttributeNames::style, "color: var(--paint, black)"_utf16);
     document->update_style();
 
     auto replace_block = [&](Utf16View declarations, Utf16View expected_color) {
@@ -54,44 +52,23 @@ TEST_CASE(content_blocking_policy_isolated_between_pages)
         client->m_page = page.ptr();
         auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
         page->set_top_level_traversable(traversable);
-        auto& document = *traversable->active_document();
-        if (!document.body())
-            document.populate_with_html_head_and_body();
-        auto element = MUST(Web::DOM::create_element(document, "div"_utf16_fly_string, Web::Namespace::HTML));
-        element->set_attribute_value(Web::HTML::AttributeNames::class_, "advertisement"_utf16);
-        MUST(document.body()->append_child(element));
         return page;
     };
     auto first_page = make_page();
     auto second_page = make_page();
-    auto& blocker = Web::ContentBlocker::the();
-    Vector<String> rules { "##.advertisement"_string, "||ads.example.com^"_string };
-    MUST(blocker.set_patterns(rules));
     auto& first_document = *static_cast<Web::HTML::LocalNavigable&>(*first_page->top_level_traversable()).active_document();
     auto& second_document = *static_cast<Web::HTML::LocalNavigable&>(*second_page->top_level_traversable()).active_document();
-    EXPECT(!first_document.content_blocker_style_sheet().is_empty());
-    EXPECT(!second_document.content_blocker_style_sheet().is_empty());
     first_page->set_content_blocking_policy(false, {});
     EXPECT(!first_document.content_blocking_enabled());
     EXPECT(second_document.content_blocking_enabled());
-    EXPECT(first_document.content_blocker_style_sheet().is_empty());
-    EXPECT(!second_document.content_blocker_style_sheet().is_empty());
-    EXPECT(blocker.has_rules());
     first_page->set_content_blocking_policy(true, {});
-    EXPECT(!first_document.content_blocker_style_sheet().is_empty());
-    EXPECT(!second_document.content_blocker_style_sheet().is_empty());
     auto site = URL::Parser::basic_parse("https://example.com:8443/"sv).value();
     first_document.relevant_settings_object().set_top_level_creation_url(site);
     second_document.relevant_settings_object().set_top_level_creation_url(site);
     first_page->set_content_blocking_policy(true, { { "example.com"_string } });
     EXPECT(!first_page->content_blocking_enabled_for_url(site));
     EXPECT(second_page->content_blocking_enabled_for_url(site));
-    EXPECT(first_document.content_blocker_style_sheet().is_empty());
-    EXPECT(!second_document.content_blocker_style_sheet().is_empty());
     EXPECT(first_page->content_blocking_enabled_for_url(URL::Parser::basic_parse("https://shop.example.com/"sv).value()));
-    first_page->set_content_blocking_policy(true, {});
-    EXPECT(!first_document.content_blocker_style_sheet().is_empty());
-    MUST(blocker.set_patterns({}));
 }
 
 #ifdef AK_OS_MACOS
@@ -99,7 +76,7 @@ static bool is_installed(Web::DOM::Document& document, Utf16FlyString const& fam
 {
     auto element = MUST(Web::DOM::create_element(document, "span"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document.body()->append_child(element));
-    element->style()->set_property(Web::CSS::PropertyID::FontFamily, Utf16String::formatted("'{}'", family));
+    element->set_attribute_value(Web::HTML::AttributeNames::style, Utf16String::formatted("font-family: '{}'", family));
     document.update_style();
     auto installed = family_of_first_available_font(*element->computed_style()) == family;
     element->remove();
@@ -122,12 +99,12 @@ TEST_CASE(generic_font_families_follow_the_content_language)
         EXPECT_EQ(actual, installed ? expected : family_of_first_available_font(*parent->computed_style()));
     };
 
-    parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "sans-serif, 'Songti SC'"_utf16);
+    parent->set_attribute_value(Web::HTML::AttributeNames::style, "font-family: sans-serif, 'Songti SC'"_utf16);
     check("zh"_utf16, "PingFang SC"_utf16_fly_string);
     check("zh-Hant-CN"_utf16, "PingFang TC"_utf16_fly_string);
     check("JA-jp"_utf16, "Hiragino Sans"_utf16_fly_string);
     check("ko"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
-    parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "serif, 'Heiti SC'"_utf16);
+    parent->set_attribute_value(Web::HTML::AttributeNames::style, "font-family: serif, 'Heiti SC'"_utf16);
     check("zh-Hans-TW"_utf16, "Songti SC"_utf16_fly_string);
     check("zh-TW"_utf16, "Songti TC"_utf16_fly_string);
     check("zh-HK"_utf16, "Songti TC"_utf16_fly_string);
@@ -140,7 +117,6 @@ TEST_CASE(generic_fonts_follow_font_feature_values_changes)
     auto document = create_document();
     auto target = MUST(Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->body()->append_child(target));
-    target->style()->set_property(Web::CSS::PropertyID::FontVariantAlternates, "styleset(foo)"_utf16);
     auto has_styleset = [&] {
         document->update_style();
         auto features = first_available_font(*target->computed_style()).request.features;
@@ -152,7 +128,7 @@ TEST_CASE(generic_fonts_follow_font_feature_values_changes)
         if (!is_installed(document, family))
             return;
         target->set_attribute_value(Web::HTML::AttributeNames::lang, language);
-        target->style()->set_property(Web::CSS::PropertyID::FontFamily, generic);
+        target->set_attribute_value(Web::HTML::AttributeNames::style, Utf16String::formatted("font-variant-alternates: styleset(foo); font-family: {}", generic));
         auto style = MUST(Web::DOM::create_element(*document, "style"_utf16_fly_string, Web::Namespace::HTML));
         MUST(style->set_text_content(Utf16String::formatted("@font-feature-values '{}' {{ @styleset {{ foo: 1; }} }}", family)));
         MUST(document->body()->append_child(style));

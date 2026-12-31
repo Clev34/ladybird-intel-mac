@@ -9,11 +9,14 @@
 //! a token nor call an entry that does.
 
 use super::*;
+use crate::css::css_pixels::CssPixelPoint;
 use crate::dom::entry_node::EntryHost;
 use crate::painting::host::FfiCaretAt;
 use crate::painting::host::FfiVisualContextTreeInputs;
 use crate::painting::paint_passes::{PassEffect, run as run_paint_pass};
+use crate::painting::viewport_mapping::{FfiViewportMapping, viewport_mapping};
 use crate::painting::visual_context::SpatialNodeTransforms;
+use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!();
 
@@ -351,48 +354,32 @@ pub unsafe extern "C" fn render_state_collect_scroll_snap_containers(
     }
 }
 
-/// The box a scroll brings the caret at `offset` in the text of `text` into view in, which it scrolls to `*offset_out`, or
-/// an invalid slot for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_scroll_target_for_text_position(
+/// The box a scroll brings the caret at `offset` in the text of `text` into view in, if any, and the offset to scroll it
+/// to.
+pub(crate) fn scroll_target_for_text_position(
     host: &crate::render_state::DocumentHost,
     text: NodeSlotId,
     offset: usize,
-    affinity_is_downstream: bool,
+    downstream: bool,
     scroll_block_axis: bool,
-    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
-    offset_out: &mut FfiCssPixelPoint,
-) -> NodeSlotId {
-    let viewport_mapping = viewport_mapping.resolve();
-    let target = {
-        read_arena(
-            host,
-            super::node_read(),
-            (
+    viewport_mapping: &crate::painting::viewport_mapping::ResolvedViewportMapping,
+) -> Option<(NodeSlotId, CssPixelPoint)> {
+    read_arena(
+        host,
+        super::node_read(),
+        (text, offset, downstream, scroll_block_axis, viewport_mapping),
+        |arena, (text, offset, downstream, scroll_block_axis, viewport_mapping)| {
+            arena.settle_scrollable_overflow();
+            crate::painting::scroll_chain::scroll_target_for_text_position(
+                &arena.paintable_rows(),
+                &viewport_mapping.mapping(),
                 text,
                 offset,
-                affinity_is_downstream,
+                downstream,
                 scroll_block_axis,
-                &viewport_mapping,
-            ),
-            |arena, (text, offset, affinity_is_downstream, scroll_block_axis, viewport_mapping)| {
-                arena.settle_scrollable_overflow();
-                crate::painting::scroll_chain::scroll_target_for_text_position(
-                    &arena.paintable_rows(),
-                    &viewport_mapping.mapping(),
-                    text,
-                    offset,
-                    affinity_is_downstream,
-                    scroll_block_axis,
-                )
-            },
-        )
-    };
-    let Some((container, scroll_offset)) = target else {
-        return NodeSlotId::INVALID;
-    };
-    *offset_out = scroll_offset.into();
-    container
+            )
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -487,25 +474,32 @@ pub(crate) fn update_visual_viewport_transform(
         .set(true);
 }
 
-/// Starts an update pass of the compositor animations of `host`'s document, with none published.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_begin_compositor_animation_update(host: &crate::render_state::DocumentHost) {
-    host.begin_compositor_animation_update();
-}
-
-/// Ends the current update pass of the compositor animations of `host`'s document, and gives the visual context tree,
-/// prepared up to date, what its effects published where `publish_pending`, or none.
+/// See [`viewport_mapping`], which this leaves in `out`.
 ///
 /// # Safety
 ///
 /// `host` must be a live document host, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_publish_compositor_animations(
+pub unsafe extern "C" fn render_state_viewport_mapping<'a>(
+    host: &'a crate::render_state::DocumentHost,
+    read: &crate::render_state::BegunRead,
+    device_pixels_per_css_pixel: f32,
+    out: &mut FfiViewportMapping<'a>,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread(host) };
+    *out = viewport_mapping(&main_thread, host, read, device_pixels_per_css_pixel);
+}
+
+/// Ends the current update pass of the compositor animations of `host`'s document, and gives the visual context tree,
+/// prepared up to date, what its effects published where `publish_pending`, or none.
+pub(crate) fn publish_compositor_animations(
+    _: &MainThread<'_>,
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     publish_pending: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
+    // SAFETY: The main thread token proves that the call is made on the thread of `host`'s document.
     unsafe { prepare_paint_properties(host, read) };
     let mut animations = host.take_compositor_animations();
     if !publish_pending {
@@ -722,7 +716,7 @@ fn frame_inputs(
 /// # Safety
 ///
 /// `host` must be the live document host of the live document `document`, on its document's thread, and the text
-/// fragment ranges must be live. Input arrays and byte buffers must be valid and immutable for this call.
+/// fragment ranges must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_record_display_list(
     document: &crate::dom::node::NodeCell,
@@ -735,8 +729,7 @@ pub unsafe extern "C" fn render_state_record_display_list(
     let document_facts = crate::dom::highlight_states::document_recording_facts(&mut main_thread, document, host, read);
     let recorder = take_recorder_for_recording(host, read);
     let frame_inputs = frame_inputs(viewport, &inputs, &recorder);
-    // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
-    let inputs = unsafe { inputs.recording_inputs(document_facts) };
+    let inputs = inputs.recording_inputs(document_facts);
     let Some(frame) = read_arena(
         host,
         read,
@@ -746,7 +739,7 @@ pub unsafe extern "C" fn render_state_record_display_list(
         host.recording().give_back_recorder(recorder);
         return FfiRecordingStart::NothingToRecord;
     };
-    let inputs = inputs.for_frame(frame.tree_inputs, frame.root_background_source);
+    let inputs = inputs.for_frame(&frame);
     let answer =
         crate::painting::recording_slot::RecordingJob::new(frame, recorder, viewport, None).run_on_paint_thread(inputs);
     host.recording().accept_recording_answer(answer);
@@ -863,8 +856,7 @@ unsafe fn record_isolated(
     let document_facts = crate::dom::highlight_states::document_recording_facts(main_thread, document, host, read);
     let mut recorder = crate::painting::record::recorder_state::RecorderState::default();
     let frame_inputs = frame_inputs(viewport, &inputs, &recorder);
-    // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
-    let inputs = unsafe { inputs.recording_inputs(document_facts) };
+    let inputs = inputs.recording_inputs(document_facts);
     let frozen = read_arena(
         host,
         read,
@@ -897,8 +889,9 @@ unsafe fn record_isolated(
         };
         (tree, context, space, border_box)
     };
-    let mut inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+    let mut inputs = inputs.for_frame(&frozen);
     inputs.isolated_subtree = Some(subtree);
+    inputs.inspector_overlays = Default::default();
     inputs.shown_frames = Some(shown_frames);
     let viewport_rect = inputs.bitmap_rect().to_float();
     let frame = frozen.frame;
@@ -1255,8 +1248,7 @@ unsafe fn record_document_element(
     let document_facts = crate::dom::highlight_states::document_recording_facts(main_thread, document, host, read);
     let mut recorder = crate::painting::record::recorder_state::RecorderState::default();
     let frame_inputs = frame_inputs(viewport, &inputs, &recorder);
-    // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
-    let inputs = unsafe { inputs.recording_inputs(document_facts) };
+    let inputs = inputs.recording_inputs(document_facts);
     let frozen = read_arena(
         host,
         read,
@@ -1266,8 +1258,9 @@ unsafe fn record_document_element(
     let scroll_offsets = host.scroll_state().device_offsets().to_vec();
     let device_pixels_per_css_pixel = frozen.tree_inputs.device_pixels_per_css_pixel;
     let tree = frozen.frame.paint_state().visual_context_tree.clone()?;
-    let mut inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+    let mut inputs = inputs.for_frame(&frozen);
     inputs.captures_document_element = !shows_view_transition;
+    inputs.inspector_overlays = Default::default();
     inputs.shown_frames = Some(shown_frames);
     let bounds = inputs.bitmap_rect().to_float();
     let frame = frozen.frame;
@@ -1357,8 +1350,7 @@ pub unsafe extern "C" fn render_state_commit_recorded_frame(
     let recorder = take_recorder_for_recording(host, read);
     let content = crate::render_state::CommittedContent::Recording {
         frame_inputs: frame_inputs(viewport, &inputs, &recorder),
-        // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
-        inputs: unsafe { inputs.recording_inputs(document_facts) },
+        inputs: inputs.recording_inputs(document_facts),
     };
     let held_for_testing = crate::painting::recording_slot::take_recording_hold_for_testing();
     // SAFETY: Guaranteed by the caller.

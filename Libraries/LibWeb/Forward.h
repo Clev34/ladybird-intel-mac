@@ -76,15 +76,6 @@ enum class PaintCommandCacheMode : u8;
 
 }
 
-namespace Web::Animations {
-
-class Animatable;
-class AnimationRef;
-class EffectRef;
-class TimelineView;
-
-}
-
 namespace Web::Bindings {
 
 class Intrinsics;
@@ -177,8 +168,6 @@ namespace Web::CSS {
 class CustomPropertyData;
 class ComputedValues;
 class ComputedStyleRecordView;
-class CSSStyleProperties;
-class RustDeclarationBlock;
 class CursorStyleValue;
 class Display;
 class PropertyNameAndID;
@@ -286,7 +275,6 @@ class NamedNodeMap;
 class Node;
 class NodeIdentity;
 class ParentNode;
-class Position;
 class ProcessingInstruction;
 class Range;
 class ShadowRoot;
@@ -384,7 +372,6 @@ namespace Web::HTML {
 enum class CheckIfUnloadingIsCanceledResult;
 enum class HoverUpdatePoint : u8;
 
-class AutoplaySettings;
 class BrowsingContext;
 class CheckUnloadingCanceledState;
 class ClassicScript;
@@ -586,13 +573,6 @@ class PerformanceEntry;
 
 }
 
-namespace Web::PictureInPicture {
-
-class PictureInPictureController;
-class PictureInPictureWindow;
-
-}
-
 namespace Web::Platform {
 
 class Timer;
@@ -606,12 +586,6 @@ namespace Web::ReferrerPolicy {
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
-
-}
-
-namespace Web::Selection {
-
-class Selection;
 
 }
 
@@ -668,7 +642,6 @@ class SVGGElement;
 class SVGGeometryElement;
 class SVGGraphicsElement;
 class SVGImageElement;
-class SVGLength;
 class SVGLineElement;
 class SVGMaskElement;
 class SVGMetadataElement;

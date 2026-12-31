@@ -1,9 +1,6 @@
 include(libweb_generators)
 
 set(SOURCES
-    Animations/Animatable.cpp
-    Animations/AnimationEffect.cpp
-    Animations/RecordHandles.cpp
     Bindings/MainThreadVM.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
@@ -21,10 +18,7 @@ set(SOURCES
     CSS/ColorResolutionStyle.cpp
     CSS/ComputedValues.cpp
     CSS/ProcessStyleData.cpp
-    CSS/RustDeclarationBlock.cpp
-    CSS/CSSStyleProperties.cpp
     CSS/CustomPropertyData.cpp
-    CSS/Invalidation/ElementStateInvalidator.cpp
     CSS/MediaList.cpp
     CSS/Screen.cpp
     CSS/StyleComputer.cpp
@@ -55,20 +49,17 @@ set(SOURCES
     DOM/Node.cpp
     DOM/NodeIdentity.cpp
     DOM/NodeObjects.cpp
-    DOM/Position.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
     DOM/Utils.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
-    Editing/EditingHistory.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
     Fetch/Fetching/ClientContextSnapshots.cpp
     Fetch/Fetching/FetchEventSink.cpp
-    Fetch/FetchMethod.cpp
     Fetch/Infrastructure/FetchAlgorithms.cpp
     Fetch/Infrastructure/FetchController.cpp
     Fetch/Infrastructure/FetchControllerRegistry.cpp
@@ -92,7 +83,6 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AutoplaySettings.cpp
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
     HTML/Canvas/Canvas2DContextBase.cpp
@@ -106,13 +96,10 @@ set(SOURCES
     HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DragDataStore.cpp
-    HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
     HTML/EventLoop/FrameCompletion.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
-    HTML/EventSource.cpp
-    HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/GlobalScopeBindingsExports.cpp
     HTML/History.cpp
@@ -123,7 +110,6 @@ set(SOURCES
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
     HTML/HTMLMediaElement.cpp
-    HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
     HTML/LinkHeaders.cpp
     HTML/LocalNavigable.cpp
@@ -143,7 +129,6 @@ set(SOURCES
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
     HTML/Parser/HTMLParser.cpp
-    HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -185,8 +170,6 @@ set(SOURCES
     HTML/WorkerGlobalScope.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IndexedDBClient.cpp
-    IndexedDB/Inspection.cpp
-    IndexedDB/RustIntegration.cpp
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
@@ -235,8 +218,6 @@ set(SOURCES
     Painting/ScrollSnap.cpp
     PermissionsAPI/Permissions.cpp
     PermissionsAPI/PermissionStore.cpp
-    PictureInPicture/PictureInPictureController.cpp
-    PictureInPicture/PictureInPictureWindow.cpp
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
@@ -245,7 +226,6 @@ set(SOURCES
     RequestIdleCallback/IdleDeadline.cpp
     ResizeObserver/ResizeObserver.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
-    Selection/Selection.cpp
     ServiceWorker/Cache.cpp
     ServiceWorker/HandleFetch.cpp
     ServiceWorker/RustIntegration.cpp
@@ -255,18 +235,12 @@ set(SOURCES
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
     SVG/SVGDecodedImageData.cpp
-    SVG/SVGGeometryElement.cpp
-    SVG/SVGLength.cpp
     UIEvents/MouseEvent.cpp
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebAuthentication/Ceremony.cpp
-    WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
-    WebAudio/AudioContext.cpp
     WebAudio/AudioServerConnection.cpp
-    WebAudio/BaseAudioContext.cpp
-    WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
     WebDriver/Actions.cpp
     WebDriver/BiDi/BiDi.cpp

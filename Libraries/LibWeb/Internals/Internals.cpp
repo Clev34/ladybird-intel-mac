@@ -48,7 +48,6 @@
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -86,7 +85,6 @@
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/PermissionsAPI/Permissions.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -607,17 +605,6 @@ static WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encod
     return track;
 }
 
-static void set_autoplay_policy(Utf16String const& policy)
-{
-    if (auto parsed = HTML::autoplay_policy_from_string(policy.utf16_view()); parsed.has_value())
-        HTML::AutoplaySettings::the().set_policy(*parsed, {});
-}
-
-static void set_accessibility_focus_target(DOM::Element& element)
-{
-    element.document().set_accessibility_focus_target(&element);
-}
-
 void set_echo_server_port(u16 const port)
 {
     s_echo_server_port = port;
@@ -680,16 +667,6 @@ static GC::Ref<WebIDL::Promise> is_known_hsts_host(HTML::Window& window, Utf16St
         WebIDL::resolve_promise_with_boolean(*promise, is_known_hsts_host);
     });
     return promise;
-}
-
-static Utf16String picture_in_picture_window_state(HTML::Window& window)
-{
-    auto const& controller = window.page().picture_in_picture_controller();
-    if (controller.is_waiting_for_window_to_open())
-        return "opening"_utf16;
-    if (controller.has_open_window())
-        return "open"_utf16;
-    return "none"_utf16;
 }
 
 static Utf16String dump_string_to_utf16(String const& string)
@@ -773,11 +750,6 @@ static void perform_per_test_cleanup(HTML::Window& window)
 
     // Restore the page to the visible state.
     window.page().client().page_did_make_request_for_testing("set-system-visibility-state"sv, Vector<String> { "visible"_string });
-}
-
-static void set_highlighted_node(HTML::Window& window, GC::Ptr<DOM::Node> node)
-{
-    window.associated_document().set_highlighted_node(node, {});
 }
 
 static void set_environments_top_level_url(HTML::Window& window, Utf16String const& url)
@@ -1244,12 +1216,9 @@ bool web_internals_set_hsts_policy(DOM::RustFFI::HookException*, HTML::Window&, 
 bool web_internals_ingest_hsts_header(DOM::RustFFI::HookException*, HTML::Window&, FlatPtr url, FlatPtr header_value);
 WebIDL::Promise* web_internals_is_known_hsts_host(HTML::Window&, FlatPtr domain);
 void web_internals_copy_context_menu_image(HTML::Window&);
-void web_internals_set_autoplay_policy(FlatPtr policy);
-FlatPtr web_internals_picture_in_picture_window_state(HTML::Window&);
 bool web_internals_audio_capture_is_pending();
 bool web_internals_media_element_is_fetching(GC::Cell& element);
 u32 web_internals_camera_capture_stream_count();
-u64 web_internals_picture_in_picture_window_page_id(HTML::Window&);
 u64 web_internals_audio_capture_stream_count();
 void web_internals_tab_audibility_transitions(HTML::Window&, void* transitions, void (*append)(void*, FlatPtr));
 void web_internals_disconnect_media_server();
@@ -1281,18 +1250,13 @@ GC::ForeignCell* web_internals_dispatch_pointer_input(DOM::Document&, WebDriver:
 void web_internals_send_key_input_through_ui_process(DOM::Document&, WebDriver::KeyInput const&);
 void web_internals_hold_next_frame(bool layout);
 u64 web_internals_wheel_event_listener_state_generation(HTML::Window&);
-void web_internals_compositor_animation_timers(HTML::Window&, bool* wakeup_is_armed, bool* observation_is_armed);
 void web_internals_for_each_active_document_of_frames(HTML::Window&, void* context, void (*append)(void* context, DOM::Document&));
 FlatPtr web_internals_last_frame_presented_by(GC::Cell& document);
 FlatPtr web_internals_display_list_window_scroll_positions(GC::Cell& document);
 bool web_internals_last_frame_keyboard_scroll_state_is_current(HTML::Window&);
 void web_internals_release_held_frame();
 bool web_internals_rendering_update_holds_tasks_of(GC::Cell& document);
-void web_internals_update_compositor_animations(HTML::Window&);
 bool web_internals_run_empty_animation_style_update_for_testing(HTML::Window&);
-void web_internals_arm_compositor_animation_timers_for_testing(HTML::Window&);
-void web_internals_fire_compositor_animation_wakeup_for_testing(HTML::Window&, double frame_time_ms);
-void web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(HTML::Window&);
 void web_internals_request_reentrant_animation_style_flush_for_testing(HTML::Window&, GC::Cell& node);
 void web_internals_request_full_layout_tree_update(HTML::Window&);
 void web_internals_did_finish_test(HTML::Window&, FlatPtr text);
@@ -1501,7 +1465,7 @@ void web_internals_simulate_drop(HTML::Window& window, double x, double y)
 
 void web_internals_set_accessibility_focus_target(GC::Cell& element)
 {
-    set_accessibility_focus_target(as<DOM::Element>(element));
+    DOM::RustFFI::rust_accessibility_set_focus_target(&as<DOM::Element>(element));
 }
 
 // Makes the page report accessibility tree changes as it does once an assistive technology has asked for the tree.
@@ -1637,16 +1601,6 @@ void web_internals_copy_context_menu_image(HTML::Window& window)
     window.page().copy_context_menu_image();
 }
 
-void web_internals_set_autoplay_policy(FlatPtr policy)
-{
-    set_autoplay_policy(Utf16String::from_raw(policy));
-}
-
-FlatPtr web_internals_picture_in_picture_window_state(HTML::Window& window)
-{
-    return picture_in_picture_window_state(window).into_raw();
-}
-
 bool web_internals_audio_capture_is_pending()
 {
     return Audio::ClientConnection::capture_is_pending_for_testing();
@@ -1660,13 +1614,6 @@ bool web_internals_media_element_is_fetching(GC::Cell& element)
 u32 web_internals_camera_capture_stream_count()
 {
     return Camera::ClientConnection::capture_stream_count_for_testing();
-}
-
-u64 web_internals_picture_in_picture_window_page_id(HTML::Window& window)
-{
-    auto picture_in_picture_window = window.page().picture_in_picture_controller().open_window();
-    VERIFY(picture_in_picture_window);
-    return picture_in_picture_window->traversable().active_document()->page().client().id().value();
 }
 
 u64 web_internals_audio_capture_stream_count()
@@ -1900,13 +1847,6 @@ u64 web_internals_wheel_event_listener_state_generation(HTML::Window& window)
     return window.associated_document().wheel_event_listener_state_generation();
 }
 
-void web_internals_compositor_animation_timers(HTML::Window& window, bool* wakeup_is_armed, bool* observation_is_armed)
-{
-    auto const& document = window.associated_document();
-    *wakeup_is_armed = document.compositor_animation_wakeup_timer_is_active();
-    *observation_is_armed = document.compositor_animation_observation_timer_is_active();
-}
-
 void web_internals_for_each_active_document_of_frames(HTML::Window& window, void* context, void (*append)(void* context, DOM::Document&))
 {
     for (auto const& navigable : window.associated_document().inclusive_descendant_navigables()) {
@@ -1953,30 +1893,9 @@ bool web_internals_rendering_update_holds_tasks_of(GC::Cell& document)
     return HTML::main_thread_event_loop().rendering_update_in_flight_holds_tasks_of_for_testing(as<DOM::Document>(document));
 }
 
-void web_internals_update_compositor_animations(HTML::Window& window)
-{
-    Layout::ForcedReadScope read { window.associated_document() };
-    window.associated_document().update_compositor_animations(read);
-}
-
 bool web_internals_run_empty_animation_style_update_for_testing(HTML::Window& window)
 {
     return Animations::RustFFI::animations_document_run_empty_animation_style_update_for_testing(&window.associated_document());
-}
-
-void web_internals_arm_compositor_animation_timers_for_testing(HTML::Window& window)
-{
-    window.associated_document().arm_compositor_animation_timers_for_testing();
-}
-
-void web_internals_fire_compositor_animation_wakeup_for_testing(HTML::Window& window, double frame_time_ms)
-{
-    window.associated_document().fire_compositor_animation_wakeup_for_testing(frame_time_ms);
-}
-
-void web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(HTML::Window& window)
-{
-    window.associated_document().force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing();
 }
 
 void web_internals_request_reentrant_animation_style_flush_for_testing(HTML::Window&, GC::Cell& node)
@@ -2351,7 +2270,10 @@ FlatPtr web_internals_dump_display_list_for_changes(HTML::Window& window, bool r
 
 void web_internals_set_highlighted_node(HTML::Window& window, GC::Cell* node)
 {
-    set_highlighted_node(window, as_if<DOM::Node>(node));
+    if (node)
+        DOM::Document::highlight_node(as<DOM::Node>(*node), {});
+    else
+        window.associated_document().remove_inspector_overlays(DOM::RustFFI::InspectorOverlayKind::Highlight);
 }
 
 void web_internals_lend_json(FlatPtr text, void* context, WebDriver::JSONNodeSteps steps)

@@ -445,14 +445,17 @@ pub(super) fn note_possible_layers(scope: NodeRef, sheet: &NativeStyleSheet) {
 }
 
 pub(super) fn invalidate_rule_caches_of_owners(sheet: &NativeStyleSheet) {
-    if sheet.engine.owners.is_empty() {
-        return;
+    if !sheet.engine.owners.is_empty() {
+        invalidate_rule_caches_of_owners_after_edit(sheet, has_counter_style_rules(sheet));
     }
-    let has_counter_style_rules = has_counter_style_rules(sheet);
+}
+
+/// `edits_counter_styles` tells if the rules that arrived in or left `sheet` can hold a `@counter-style` rule.
+pub(super) fn invalidate_rule_caches_of_owners_after_edit(sheet: &NativeStyleSheet, edits_counter_styles: bool) {
     for index in 0..sheet.engine.owners.len() {
         let owner = sheet.engine.owners.get(index);
         note_possible_layers(owner, sheet);
-        scope_sheet_changed(owner, has_counter_style_rules);
+        scope_sheet_changed(owner, edits_counter_styles);
     }
 }
 
@@ -565,21 +568,25 @@ pub(super) fn publish_cascade_layer_order(scope: NodeRef, mut pending_attachment
     });
 }
 
+fn is_owned_before(sheet: &ScopeSheet, owner_node: NodeRef) -> bool {
+    let existing = sheet
+        .engine
+        .owner_node()
+        .expect("a sheet of a style sheet list has an owner node");
+    compare_document_position(existing, owner_node) & DOCUMENT_POSITION_FOLLOWING != 0
+}
+
 fn insert_sheet_in_tree_order(sheets: &mut Vec<ScopeSheet>, sheet: ScopeSheet) {
     let owner_node = sheet
         .engine
         .owner_node()
         .expect("a sheet of a style sheet list has an owner node");
-    let index = (0..sheets.len())
-        .rev()
-        .find(|&index| {
-            let existing = sheets[index]
-                .engine
-                .owner_node()
-                .expect("a sheet of a style sheet list has an owner node");
-            compare_document_position(existing, owner_node) & DOCUMENT_POSITION_FOLLOWING != 0
-        })
-        .map_or(0, |index| index + 1);
+    // OPTIMIZATION: A sheet usually arrives after all others. Each comparison can walk all siblings of the owner nodes.
+    let index = if sheets.last().is_none_or(|last| is_owned_before(last, owner_node)) {
+        sheets.len()
+    } else {
+        sheets.partition_point(|existing| is_owned_before(existing, owner_node))
+    };
     sheets.insert(index, sheet);
 }
 
@@ -743,7 +750,15 @@ pub(crate) fn move_sheet(sheet: &NativeStyleSheet) {
         return;
     }
     let entry = take_sheet(source, sheet);
-    insert_sheet_in_tree_order(&mut data_of(source).sheets.borrow_mut(), entry);
+    let owner_node = sheet.engine.owner_node().expect("a sheet of a list has an owner node");
+    {
+        let mut sheets = data_of(source).sheets.borrow_mut();
+        // Sheets whose owner nodes moved along can still have their old places, so the list may be out of tree order.
+        let previous = sheets
+            .iter()
+            .rposition(|existing| is_owned_before(existing, owner_node));
+        sheets.insert(previous.map_or(0, |index| index + 1), entry);
+    }
     synchronize_css_connected_font_order(source, sheet);
     let following = following_sheet(source, sheet);
     sheet_input::record_stylesheet_attached(sheet, source, following.as_deref());
@@ -1278,7 +1293,7 @@ fn publish_position_try_rules(scope: NodeRef, data: &StyleScopeData) {
     }
 }
 
-pub(super) fn build_rule_cache_if_needed(scope: NodeRef) {
+fn build_rule_cache_if_needed(scope: NodeRef) {
     // NB: Only build_rule_cache() sets this, and whatever makes what it built stale clears it.
     if !has_flag(scope, STYLE_SCOPE_HAS_PUBLISHED_RULE_CACHE) {
         build_rule_cache(scope);
@@ -1301,6 +1316,10 @@ pub(super) fn invalidate_style_cache(scope: NodeRef) {
         drop(data.rule_cache.take());
     }
     set_flag(scope, STYLE_SCOPE_HAS_PUBLISHED_RULE_CACHE, false);
+    // The first style update of a document publishes the rule caches of all of its scopes.
+    if let Some(host) = document.document_core().style_engine_host() {
+        host.engine_memo().note_sheet_input(document);
+    }
     // The registered custom properties cache is built from the document's active stylesheets, so it only needs a
     // rebuild when the document scope's rule set changes.
     if scope.is_document() {
@@ -1638,14 +1657,7 @@ pub(crate) fn counter_styles_read_the_viewport(document: NodeRef) -> bool {
 }
 
 /// Has the scopes of `document` whose counter styles read the viewport, which moved, resolve them again.
-///
-/// # Safety
-///
-/// `document` must be a live document, on its thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_invalidate_counter_styles_that_read_the_viewport(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { node(document) };
+pub(super) fn invalidate_counter_styles_that_read_the_viewport(document: NodeRef) {
     let reads_the_viewport = |scope| has_flag(scope, STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT);
     let mut any_scope_reads_the_viewport = false;
     let mut mark_reader = |scope| {
@@ -1695,10 +1707,11 @@ pub(crate) fn shadow_root_left_document(document: NodeRef, shadow_root: NodeRef)
 }
 
 /// Brings what the style engine holds of the rule caches of the scopes of `document` up to date, for a style update to
-/// look up `@keyframes` in. Gives up what the shadow roots that left published, and builds the rule cache of every
-/// scope.
+/// look up `@keyframes` in, and for layout to look up `@position-try` in. Gives up what the shadow roots that left
+/// published, and builds the rule cache of every scope.
 pub(super) fn publish_rule_caches_of_document(document: NodeRef) {
     let data = data_of(document);
+    sheet_input::host_of(document).engine_memo().has_sheet_input.set(false);
     // OPTIMIZATION: Only a change of the style sheet set invalidates a rule cache, and a shadow root that leaves changes
     //               it too.
     // NB: The generation is read before the walk, so that a change the walk itself makes walks again next time.

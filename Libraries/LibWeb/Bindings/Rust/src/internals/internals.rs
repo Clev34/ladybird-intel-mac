@@ -67,6 +67,7 @@ use crate::geolocation::geolocation_position_error_code::GeolocationPositionErro
 use crate::geometry::dom_point_read_only::DOMPointReadOnly;
 use crate::geometry::dom_rect::DOMRect;
 use crate::html::animation_frame_callbacks::web_html_global_scope_has_animation_frame_callbacks;
+use crate::html::autoplay::{AutoplayPolicy, set_autoplay_policy};
 use crate::html::console_input_completion;
 use crate::html::decoded_image_data::{animated_facts_for_testing, data_from_ref};
 use crate::html::devtools_object_table::{DebuggerObjectProperties, LoggedObjects, OwnedObjectTable, PropertiesError};
@@ -112,7 +113,9 @@ use libweb_rust::dom::collection::has_valid_cache;
 use libweb_rust::dom::node_directory::live_node_from_unique_id;
 use libweb_rust::editing::document_editing::{EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS};
 use libweb_rust::editing::spelling;
-use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef, associated_animations, pseudo_element_name};
+use libweb_rust::web_animations::{
+    self, TimelineDescription, TimelineRecordRef, associated_animations, pseudo_element_name,
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -420,12 +423,9 @@ unsafe extern "C" {
     ) -> bool;
     fn web_internals_is_known_hsts_host(window: *mut c_void, domain: usize) -> *mut c_void;
     fn web_internals_copy_context_menu_image(window: *mut c_void);
-    fn web_internals_set_autoplay_policy(policy: usize);
-    fn web_internals_picture_in_picture_window_state(window: *mut c_void) -> usize;
     safe fn web_internals_audio_capture_is_pending() -> bool;
     fn web_internals_media_element_is_fetching(element: *mut c_void) -> bool;
     safe fn web_internals_camera_capture_stream_count() -> u32;
-    fn web_internals_picture_in_picture_window_page_id(window: *mut c_void) -> u64;
     safe fn web_internals_audio_capture_stream_count() -> u64;
     fn web_internals_tab_audibility_transitions(
         window: *mut c_void,
@@ -463,11 +463,6 @@ unsafe extern "C" {
     fn web_internals_synchronize_compositor(window: *mut c_void);
     safe fn web_internals_hold_next_frame(layout: bool);
     fn web_internals_wheel_event_listener_state_generation(window: *mut c_void) -> u64;
-    fn web_internals_compositor_animation_timers(
-        window: *mut c_void,
-        wakeup_is_armed: &mut bool,
-        observation_is_armed: &mut bool,
-    );
     /// Hands `append` the active document of each local navigable of the document of the window and its descendants.
     fn web_internals_for_each_active_document_of_frames(
         window: *mut c_void,
@@ -479,13 +474,7 @@ unsafe extern "C" {
     fn web_internals_last_frame_keyboard_scroll_state_is_current(window: *mut c_void) -> bool;
     safe fn web_internals_release_held_frame();
     fn web_internals_rendering_update_holds_tasks_of(document: *mut c_void) -> bool;
-    fn web_internals_update_compositor_animations(window: *mut c_void);
     fn web_internals_run_empty_animation_style_update_for_testing(window: *mut c_void) -> bool;
-    fn web_internals_arm_compositor_animation_timers_for_testing(window: *mut c_void);
-    fn web_internals_fire_compositor_animation_wakeup_for_testing(window: *mut c_void, frame_time_ms: f64);
-    fn web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
-        window: *mut c_void,
-    );
     fn web_internals_request_reentrant_animation_style_flush_for_testing(window: *mut c_void, node: *mut c_void);
     fn web_internals_request_full_layout_tree_update(window: *mut c_void);
     fn web_internals_did_finish_test(window: *mut c_void, text: usize);
@@ -3261,14 +3250,14 @@ impl Internals {
     }
 
     pub(crate) fn set_autoplay_policy(&self, _: &BrandedCallContext<'_>, policy: Utf16String) -> WebIdlResult<()> {
-        // SAFETY: The policy is lent for the call.
-        unsafe { web_internals_set_autoplay_policy(policy.raw_identity()) };
+        if let Some(policy) = AutoplayPolicy::from_name(&policy) {
+            set_autoplay_policy(policy);
+        }
         Ok(())
     }
 
-    pub(crate) fn picture_in_picture_window_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        // SAFETY: The window is live, and the callee gives up the state.
-        Ok(unsafe { Utf16String::from_raw_owned(web_internals_picture_in_picture_window_state(self.window.as_ptr())) })
+    pub(crate) fn picture_in_picture_window_state(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        Ok(PageState::of_document(&document(cx)).picture_in_picture.window_state())
     }
 
     pub(crate) fn audio_capture_is_pending(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -3319,9 +3308,12 @@ impl Internals {
         Ok(web_internals_camera_capture_stream_count())
     }
 
-    pub(crate) fn picture_in_picture_window_page_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
-        // SAFETY: The window is live.
-        Ok(unsafe { web_internals_picture_in_picture_window_page_id(self.window.as_ptr()) })
+    pub(crate) fn picture_in_picture_window_page_id(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
+        let page = PageState::of_document(&document(cx));
+        Ok(page
+            .picture_in_picture
+            .window_page_id()
+            .expect("the test opened a window"))
     }
 
     pub(crate) fn audio_capture_stream_count(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
@@ -3802,9 +3794,8 @@ impl Internals {
         Ok(unsafe { web_internals_rendering_update_holds_tasks_of(document.cell().as_ptr()) })
     }
 
-    pub(crate) fn update_compositor_animations(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_update_compositor_animations(self.window.as_ptr()) };
+    pub(crate) fn update_compositor_animations(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_animations::update_compositor_animations(cx, self.window.associated_document().cell());
         Ok(())
     }
 
@@ -3827,32 +3818,29 @@ impl Internals {
         Ok(unsafe { web_internals_run_empty_animation_style_update_for_testing(self.window.as_ptr()) })
     }
 
-    pub(crate) fn arm_compositor_animation_timers_for_testing(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_arm_compositor_animation_timers_for_testing(self.window.as_ptr()) };
+    pub(crate) fn arm_compositor_animation_timers_for_testing(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_animations::arm_compositor_animation_timers_for_testing(cx, self.window.associated_document().cell());
         Ok(())
     }
 
     pub(crate) fn fire_compositor_animation_wakeup_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         frame_time_ms: f64,
     ) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_fire_compositor_animation_wakeup_for_testing(self.window.as_ptr(), frame_time_ms) };
+        let document = self.window.associated_document();
+        web_animations::fire_compositor_animation_wakeup_for_testing(cx, document.cell(), frame_time_ms);
         Ok(())
     }
 
     pub(crate) fn force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
     ) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe {
-            web_internals_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
-                self.window.as_ptr(),
-            );
-        }
+        web_animations::force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing(
+            cx,
+            self.window.associated_document().cell(),
+        );
         Ok(())
     }
 
@@ -3947,15 +3935,8 @@ impl Internals {
 
     pub(crate) fn dump_compositor_animations(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         let animations = render_state_testing::dump_compositor_animations(cx, associated_document(cx));
-        let (mut wakeup_is_armed, mut observation_is_armed) = (false, false);
-        // SAFETY: The window is live.
-        unsafe {
-            web_internals_compositor_animation_timers(
-                self.window.as_ptr(),
-                &mut wakeup_is_armed,
-                &mut observation_is_armed,
-            );
-        }
+        let (wakeup_is_armed, observation_is_armed) =
+            web_animations::armed_compositor_animation_timers(cx, self.window.associated_document().cell());
         let mut dump = animations.to_utf16().into_owned();
         if wakeup_is_armed {
             dump.extend("wakeup timer armed\n".encode_utf16());

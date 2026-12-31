@@ -39,6 +39,7 @@ use crate::css::custom_property_registration::{
     republish_custom_property_environments_if_needed, update_custom_property_registry,
 };
 use crate::css::ffi_stats::{begin_complete_style_update, end_complete_style_update};
+use crate::css::style::environment_changes::evaluate_media_rules;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::cssom_view::{document_element, viewport_rect};
 use crate::dom::document::{
@@ -46,7 +47,7 @@ use crate::dom::document::{
     layout_step, update_layout,
 };
 use crate::dom::element::as_element;
-use crate::dom::element_core::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY;
+use crate::dom::element_style::style_depends_on_size_container_query;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::highlight_styles::{needs_highlight_style_update, update_styles_of_moved_highlights};
 use crate::dom::node::NodeCell;
@@ -313,7 +314,7 @@ fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &Begu
 
 fn evaluate_media_rules_if_needed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if document.document_core().needs_media_rule_evaluation() {
-        layout_step(main_thread, document, DocumentLayoutStep::EvaluateMediaRules);
+        evaluate_media_rules(main_thread, document);
     }
 }
 
@@ -646,12 +647,7 @@ pub(crate) fn container_query_style_awaits_layout(main_thread: &mut MainThread<'
     let depends_on_size_container_query = std::iter::successors(Some(target), |inheriting| {
         inheriting.element_to_inherit_style_from(main_thread)
     })
-    .any(|target| {
-        target
-            .element
-            .element_core()
-            .is_some_and(|core| core.style_flags() & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0)
-    });
+    .any(|target| style_depends_on_size_container_query(target.element));
     if !depends_on_size_container_query {
         return false;
     }

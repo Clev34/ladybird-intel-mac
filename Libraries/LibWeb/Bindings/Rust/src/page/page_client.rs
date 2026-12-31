@@ -7,6 +7,8 @@
 use core::ffi::c_void;
 
 use ak::{Span, Utf16String};
+use libaudio_rust::playback_group_id::PlaybackGroupId;
+use libgfx_rust::IntSize;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libjs_rust::api::{Root, Trace, Value, Vm};
 use liburl_rust::{RustUrl, Url};
@@ -54,6 +56,7 @@ unsafe extern "C" {
     fn web_page_client_id(page_client: *mut c_void) -> u64;
     fn web_page_client_allocate_cross_process_id(page_client: *mut c_void, id: &mut CrossProcessId);
     fn web_page_client_device_pixels_per_css_pixel(page_client: *mut c_void) -> f64;
+    fn web_page_client_audio_context_playback_group(page_client: *mut c_void) -> u64;
     fn web_page_client_maximum_frames_per_second(page_client: *mut c_void) -> f64;
     fn web_page_client_wait_for_display_tick(page_client: *mut c_void) -> bool;
     fn web_page_client_page_did_report_worker_exception(
@@ -69,6 +72,8 @@ unsafe extern "C" {
     );
     fn web_page_client_page_did_notify_about_user_activation(page_client: *mut c_void, document: *mut c_void);
     fn web_page_client_is_headless(page_client: *mut c_void) -> bool;
+    fn web_page_client_has_active_devtools_client(page_client: *mut c_void) -> bool;
+    fn web_page_client_page_did_update_indexed_database(page_client: *mut c_void, update: ak::Span<'_, u8>);
     fn web_page_client_page_did_change_favicon(
         page_client: *mut c_void,
         document: *mut c_void,
@@ -106,6 +111,8 @@ unsafe extern "C" {
         navigable_id: &CrossProcessId,
         request_type: FullscreenRequestType,
     );
+    fn web_page_client_page_did_exit_picture_in_picture(page_client: *mut c_void);
+    fn web_page_client_page_did_change_picture_in_picture_video_size(page_client: *mut c_void, video_size: &IntSize);
     fn web_page_client_request_geolocation(
         page_client: *mut c_void,
         request: GeolocationClientRequest,
@@ -197,6 +204,11 @@ impl CppPageClient {
         unsafe { web_page_client_device_pixels_per_css_pixel(self.0.as_ptr()) }
     }
 
+    pub(crate) fn audio_context_playback_group(&self) -> PlaybackGroupId {
+        // SAFETY: The page client is live.
+        PlaybackGroupId::new(unsafe { web_page_client_audio_context_playback_group(self.0.as_ptr()) })
+    }
+
     pub(crate) fn maximum_frames_per_second(&self) -> f64 {
         // SAFETY: The page client is live.
         unsafe { web_page_client_maximum_frames_per_second(self.0.as_ptr()) }
@@ -240,6 +252,19 @@ impl CppPageClient {
     pub(crate) fn is_headless(&self) -> bool {
         // SAFETY: The page client is live.
         unsafe { web_page_client_is_headless(self.0.as_ptr()) }
+    }
+
+    pub(crate) fn has_active_devtools_client(&self) -> bool {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_has_active_devtools_client(self.0.as_ptr()) }
+    }
+
+    /// Sends DevTools the update of what it shows of the databases of the page, which is JSON.
+    pub(crate) fn page_did_update_indexed_database(&self, update: &str) {
+        // SAFETY: The page client is live, and the update is lent for the call.
+        unsafe {
+            web_page_client_page_did_update_indexed_database(self.0.as_ptr(), ak::Span::new(update.as_bytes()));
+        }
     }
 
     /// Shows the icon at the URL for the document, or none.
@@ -359,6 +384,17 @@ impl CppPageClient {
         };
         // SAFETY: The page client is live.
         unsafe { web_page_client_request_fullscreen(self.0.as_ptr(), request, &navigable_id, request_type) };
+    }
+
+    /// Closes the Picture-in-Picture window of the page.
+    pub(crate) fn page_did_exit_picture_in_picture(&self) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_page_did_exit_picture_in_picture(self.0.as_ptr()) };
+    }
+
+    pub(crate) fn page_did_change_picture_in_picture_video_size(&self, video_size: IntSize) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_page_did_change_picture_in_picture_video_size(self.0.as_ptr(), &video_size) };
     }
 
     pub(super) fn request_geolocation(&self, request: GeolocationClientRequest, id: u64, document: &CppDocument) {

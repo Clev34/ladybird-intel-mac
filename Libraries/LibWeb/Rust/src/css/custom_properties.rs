@@ -39,7 +39,7 @@ use crate::css::parser::component_value::{
     consume_a_counted_list_of_component_values, trim_whitespace,
 };
 use crate::css::parser::query_parser::{
-    FeatureComparison, FfiMediaEnvironment, MatchResult, StyleFeature, StyleRangeValue as ParsedStyleRangeValue,
+    FeatureComparison, MatchResult, MediaEnvironment, StyleFeature, StyleRangeValue as ParsedStyleRangeValue,
     parse_and_evaluate_media_if_condition, parse_and_evaluate_supports_if_condition, parse_style_range,
     strip_important,
 };
@@ -1515,7 +1515,7 @@ struct ASFResolutionContext<'a> {
     uses_attr_tainted_url: bool,
     custom_functions: Option<&'a CustomFunctionRegistry<'a>>,
     parse_context: Option<&'a ParseContext<'a>>,
-    media_environment: Option<&'a FfiMediaEnvironment<'a>>,
+    media_environment: Option<MediaEnvironment<'a>>,
     /// What lengths in a style query resolve against: the element's last computed style.
     style_query_length_resolution_context: Option<&'a crate::css::style_compute::FfiLengthResolutionContext>,
     /// What colors in a style query resolve against, where the queried element's are known.
@@ -4255,7 +4255,7 @@ pub(crate) struct VarResolutionInputs<'a> {
     pub(crate) inheritance_store: Option<&'a CustomPropertyStore>,
     pub(crate) registry: Option<&'a CustomPropertyRegistry>,
     pub(crate) parse_context: Option<&'a ParseContext<'a>>,
-    pub(crate) media_environment: Option<&'a FfiMediaEnvironment<'a>>,
+    pub(crate) media_environment: Option<MediaEnvironment<'a>>,
     pub(crate) attribute_names_are_ascii_case_insensitive: bool,
     pub(crate) style_query_inputs: Option<&'a crate::css::cascaded_properties::StyleQueryInputs>,
     /// Gives the base value of a random caching key of the element substituted for, from its name and whether the
@@ -5020,32 +5020,6 @@ pub extern "C" fn rust_custom_property_store_destroy(store: OwnedArc<CustomPrope
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_retain(store: ArcRef<'_, CustomPropertyStore>) {
     let _ = Arc::into_raw(store.to_arc());
-}
-
-/// The store `store` lies over in its chain, or, for the values an element's animations sample,
-/// the store of the environment they lie over; borrowed, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_chain_parent(store: &CustomPropertyStore) -> *const c_void {
-    store
-        .chain_parent()
-        .map_or(std::ptr::null(), |parent| Arc::as_ptr(parent).cast())
-}
-
-/// The value `name_raw` takes in `store`, or in a store it lies over, borrowed, with whether it
-/// is important in `important`; null where none of them holds a value of it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_get(
-    store: &CustomPropertyStore,
-    name_raw: usize,
-    important: &mut bool,
-) -> *const StyleValueData {
-    match store.get(name_raw) {
-        Some(entry) => {
-            *important = entry.important;
-            entry.value.pointer()
-        }
-        None => std::ptr::null(),
-    }
 }
 
 /// Hands every custom property `store` holds a value of, its own or one of a store it lies over,

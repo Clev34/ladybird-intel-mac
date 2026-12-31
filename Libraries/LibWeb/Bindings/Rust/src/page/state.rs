@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
+use super::find_in_page::FindInPage;
 use super::fullscreen::Fullscreen;
 use super::geolocation::GeolocationRequests;
 use super::media_context_menu::MediaContextMenu;
@@ -25,6 +26,7 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::OnceSteps;
 use crate::dom::document::CppDocument;
 use crate::media_session::active_media_session::ActiveMediaSession;
+use crate::picture_in_picture::picture_in_picture_controller::PictureInPictureController;
 use crate::webdriver::input_commands::WebDriverInput;
 
 unsafe extern "C" {
@@ -39,15 +41,18 @@ unsafe extern "C" {
 
 #[derive(Trace)]
 pub(crate) struct PageState {
-    page: CppCell,
+    pub(super) page: CppCell,
     pub(crate) active_media_session: ActiveMediaSession,
-    pub(super) client: CppPageClient,
+    pub(crate) client: CppPageClient,
+    /// The find-in-page session, once the page was searched.
+    pub(super) find_in_page: GcRefCell<Option<Gc<EmbedderCell<FindInPage>>>>,
     pub(super) fullscreen: Fullscreen,
     pub(super) geolocation: GeolocationRequests,
     pub(super) media_context_menu: MediaContextMenu,
     pub(super) media_elements: MediaElements,
     pub(super) notifications: Notifications,
     pub(super) pickers: Pickers,
+    pub(crate) picture_in_picture: PictureInPictureController,
     pub(super) text_services: TextServices,
     pub(super) translation: Translation,
     pub(crate) webdriver_input: WebDriverInput,
@@ -102,12 +107,14 @@ pub extern "C" fn web_page_state_create(
         page: CppCell::from_lent(page),
         active_media_session: ActiveMediaSession::default(),
         client: CppPageClient::from_lent(client),
+        find_in_page: GcRefCell::default(),
         fullscreen: Fullscreen::default(),
         geolocation: GeolocationRequests::default(),
         media_context_menu: MediaContextMenu::default(),
         media_elements: MediaElements::default(),
         notifications: Notifications::default(),
         pickers: Pickers::default(),
+        picture_in_picture: PictureInPictureController::default(),
         text_services: TextServices::default(),
         translation: Translation::default(),
         webdriver_input: WebDriverInput::default(),

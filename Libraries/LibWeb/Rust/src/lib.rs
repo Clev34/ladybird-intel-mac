@@ -108,11 +108,13 @@ pub mod fonts {
 }
 pub use css::style::applied_rules;
 pub use css::style::computed_style_read;
+pub use css::style::environment_changes;
 pub use css::style::scope_sheets;
 pub use css::style::sheet_imports::StyleSheetImport;
 pub use css::style::sheet_input;
 pub use css::style::sheet_parsing::FetchedStyleSheet;
 pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
+pub use html::event_loop::task::run_in_decoded_svg_document;
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
@@ -138,8 +140,8 @@ pub use svg::animation as svg_animation;
 pub use svg::parse_svg_order;
 pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
-    current_translate_is_writable as svg_current_translate_is_writable,
-    set_current_translate as svg_set_current_translate,
+    current_scale as svg_current_scale, current_translate_is_writable as svg_current_translate_is_writable,
+    set_current_scale as svg_set_current_scale, set_current_translate as svg_set_current_translate,
 };
 pub use svg::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,

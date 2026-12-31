@@ -14,7 +14,6 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Animations/Animatable.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
@@ -69,8 +68,7 @@ enum class CustomElementState : u8 {
 //     Rust/src/dom/element_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
-    , public ChildNode<Element>
-    , public Animations::Animatable {
+    , public ChildNode<Element> {
     GC_CELL(Element, ParentNode);
 
 public:
@@ -131,9 +129,6 @@ public:
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
 
-    // Tells the hover of the render clock what link this element is, as its href or style node changed.
-    void record_style_environment_change();
-
     [[nodiscard]] bool has_custom_highlight_styles() const;
 
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
@@ -189,14 +184,6 @@ public:
             callback(static_cast<CSS::PseudoElement>(count_trailing_zeroes(pseudo_elements)));
     }
 
-    // The CSSOM object of the element's own declarations, made on first use; null if it has none.
-    GC::Ptr<CSS::CSSStyleProperties> inline_style();
-    // The element's own declarations, without making their CSSOM object; null if it has none.
-    CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
-    bool has_inline_style_declarations() const;
-
-    GC::Ref<CSS::CSSStyleProperties> style();
-
     [[nodiscard]] GC::Ptr<Element const> element_to_inherit_style_from(Optional<CSS::PseudoElement>) const;
 
     // NB: Empty if the steps threw.
@@ -208,14 +195,10 @@ public:
     // https://fullscreen.spec.whatwg.org/#fullscreen-flag
     bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
 
-    bool is_picture_in_picture_element() const;
-
     // NB: Empty if the steps threw.
     Optional<Utf16String> outer_html() const;
     // NB: False if the steps threw.
     bool set_outer_html(Utf16String const& html);
-
-    bool is_focused() const;
 
     bool is_document_element() const;
 
@@ -229,26 +212,14 @@ public:
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
 
     [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_data(Optional<CSS::PseudoElement>) const;
-    // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
-    // pseudo-element's own animations sample.
-    [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
 
-    // Whether this element's style resolution called a custom function. Which one is not reported by
-    // the substitution machinery, so an `@function` change reaches the elements that called any.
-    bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
-
-    bool style_uses_if_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION); }
-    bool style_depends_on_viewport_metrics() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS); }
     bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
     bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    bool is_focusable() const;
 
     Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
     Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
@@ -260,8 +231,6 @@ public:
     bool is_viewport_propagation_source() const;
 
     static bool rust_stays_at_scroll_origin(Node*);
-
-    bool is_actually_disabled() const;
 
     bool has_display_contents() const;
 
@@ -307,8 +276,6 @@ protected:
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
 
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
     CustomElementState custom_element_state() const { return static_cast<CustomElementState>(m_element_core.custom_element_state); }
@@ -323,6 +290,10 @@ private:
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
+
+    // The element's lists of its animations, or null, which only libweb_rust reads and writes, see
+    // Rust/src/animations/element_animations.rs.
+    void* m_animations { nullptr };
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.

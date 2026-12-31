@@ -18,19 +18,22 @@ use super::tree::TreeScopeID;
 use crate::css::cascaded_properties::CascadeOrigin;
 use crate::css::media_features::MediaFeatureEnvironment;
 use crate::css::media_list::MediaQueries;
-use crate::css::parser::query_parser::FfiMediaEnvironment;
+use crate::css::parser::query_parser::MediaEnvironment;
 use crate::css::rule::compilation::{
-    CompilationHost, NativeCompilationPurpose, NativeStylePublication, style_sheet_compile,
-    user_agent_style_sheet_publish,
+    Compilation, CompilationHost, NativeStylePublication, style_sheet_compile, user_agent_style_sheet_publish,
 };
+use crate::css::rule::mutation::Insertion;
 use crate::css::rule::read::RuleRef;
 use crate::css::rule::{NativeRule, NativeRuleType};
+use crate::css::style::document_style::style_of;
 use crate::css::style_sheet::{
     NativeStyleSheet, NativeStyleSheetFlag, NativeStyleSheetMediaEvaluation, NativeStyleSheetMediaState,
+    UserAgentIndexThread, prepare_user_agent_style_sheet,
 };
 use crate::dom::bindings::OnMainThread;
 use crate::dom::cssom_view::forced_read;
 use crate::dom::dispatch::document_with_api_base_url;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::{FastMap, FastSet};
@@ -45,9 +48,8 @@ use std::sync::OnceLock;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// What reads a media environment.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaEnvironmentReaders {
+pub(super) enum MediaEnvironmentReaders {
     /// The @media rules of the document.
     MediaRules,
     /// The MediaQueryLists of the document, and the media attributes of its elements.
@@ -57,14 +59,8 @@ pub enum MediaEnvironmentReaders {
 unsafe extern "C" {
     /// The Layout::RustFFI::DocumentHost of the style engine of `document`.
     fn web_css_style_engine_host(document: &NodeCell) -> *const c_void;
-    /// Lends the media environment of `document` to `call`, which it makes with `context`. What `readers` read of the
-    /// viewport narrows the sizes over which they answer the same.
-    fn web_css_lend_media_environment(
-        document: &NodeCell,
-        readers: MediaEnvironmentReaders,
-        context: *mut c_void,
-        call: unsafe extern "C" fn(*mut c_void, FfiMediaEnvironment<'_>),
-    );
+    /// Writes the media features of the window of `document` to `features`, or answers that it has no window.
+    fn web_css_media_features(document: &NodeCell, features: *mut MediaFeatureEnvironment) -> bool;
     /// Whether the render owner takes the rules of a sheet in beside the host as `document` parses: until its first
     /// style update, while it has a navigable.
     fn web_css_streams_rule_writes(document: &NodeCell) -> bool;
@@ -160,30 +156,35 @@ pub(crate) fn flush_style_engine(document: NodeRef) {
     super::transaction::flush(&mut unsafe { main_thread() }, document);
 }
 
+/// Calls `visit` with the media environment of `document`. What `readers` read of the viewport narrows the sizes over
+/// which they answer the same.
 pub(super) fn with_media_environment(
     document: NodeRef,
     readers: MediaEnvironmentReaders,
-    visit: &mut dyn FnMut(FfiMediaEnvironment<'_>),
+    visit: &mut dyn FnMut(MediaEnvironment<'_>),
 ) {
-    unsafe extern "C" fn call(visit: *mut c_void, environment: FfiMediaEnvironment<'_>) {
-        // SAFETY: The context is the visit below, for the duration of the call.
-        let visit = unsafe { &mut *visit.cast::<&mut dyn FnMut(FfiMediaEnvironment<'_>)>() };
-        visit(environment);
-    }
-    let mut visit = visit;
-    // SAFETY: The document is live, and the visit outlives the call.
-    unsafe {
-        web_css_lend_media_environment(document.cell(), readers, (&raw mut visit).cast(), call);
-    }
+    let features = media_features(document);
+    let style = style_of(&document);
+    let steady_viewport = match readers {
+        MediaEnvironmentReaders::MediaRules => &style.steady_viewport_for_media_rules,
+        MediaEnvironmentReaders::MediaQueryLists => &style.steady_viewport_for_media_query_lists,
+    };
+    visit(MediaEnvironment::new(features.as_ref()).keeping_steady(steady_viewport));
 }
 
 /// The media features of the window of `document`, or none where it has no window.
 pub(crate) fn media_features(document: NodeRef) -> Option<MediaFeatureEnvironment> {
-    let mut features = None;
-    with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
-        features = environment.features().copied();
-    });
-    features
+    let mut features = MediaFeatureEnvironment::default();
+    // SAFETY: The document is live, and the features are written during the call.
+    unsafe { web_css_media_features(document.cell(), &raw mut features) }.then_some(features)
+}
+
+/// Prepares the rules and the index of the default user agent sheet beside this thread, as `document` answers the
+/// conditions of the sheet.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_css_prepare_user_agent_rules(document: EntryNode<'_>) {
+    let features = media_features(document.enter().1);
+    prepare_user_agent_style_sheet(MediaEnvironment::new(features.as_ref()), UserAgentIndexThread::OfItsOwn);
 }
 
 /// Whether `queries` match `document`. A list of script's, which `is_of_script` says they are of, turns off the forced
@@ -194,23 +195,31 @@ pub fn media_queries_match_document(
     queries: &MediaQueries,
     is_of_script: bool,
 ) -> bool {
-    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
-    media_queries_match(document, queries, is_of_script)
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let mut matches_dark_color_scheme = false;
+    let matches = media_queries_match(
+        document,
+        queries,
+        is_of_script.then_some(&mut matches_dark_color_scheme),
+    );
+    if matches_dark_color_scheme {
+        note_matching_dark_color_scheme_query(&mut main_thread, document);
+    }
+    matches
 }
 
-/// See [`media_queries_match_document`].
-pub(crate) fn media_queries_match(document: NodeRef, queries: &MediaQueries, is_of_script: bool) -> bool {
+/// Whether `queries` match `document`. Notes in `matches_dark_color_scheme` whether a query that matches asks for a
+/// dark color scheme.
+pub(crate) fn media_queries_match(
+    document: NodeRef,
+    queries: &MediaQueries,
+    matches_dark_color_scheme: Option<&mut bool>,
+) -> bool {
     let mut matches = false;
-    let mut matches_dark_color_scheme = false;
+    let mut matches_dark_color_scheme = matches_dark_color_scheme;
     with_media_environment(document, MediaEnvironmentReaders::MediaQueryLists, &mut |environment| {
-        matches = queries.evaluate(
-            environment.borrow(),
-            is_of_script.then_some(&mut matches_dark_color_scheme),
-        );
+        matches = queries.evaluate(environment, matches_dark_color_scheme.as_deref_mut());
     });
-    if matches_dark_color_scheme {
-        note_matching_dark_color_scheme_query(document);
-    }
     matches
 }
 
@@ -396,19 +405,22 @@ fn compile_rules_into(
     document: NodeRef,
     sheet_id: u32,
     sheet: &NativeStyleSheet,
-    rule_identity: u64,
-    purpose: NativeCompilationPurpose,
+    target: Compilation<'_>,
     may_name_layers: MayNameLayers,
 ) {
     // An implicit scope is named by its root's identity, which a root still waiting to arrive takes first.
-    if crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()) {
+    let needs_scope_root = match target {
+        Compilation::Insertion(insertion) => insertion.needs_scope_root(),
+        _ => crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()),
+    };
+    if needs_scope_root {
         // SAFETY: The document is only reached on the main thread.
         take_in_pending_style_arrivals(&mut unsafe { main_thread() }, document);
     }
     let compilation = CompilationHost {
         implicit_scope_root: &implicit_scope_root,
         visit_rule: &|source, rule, _, result| {
-            if purpose == NativeCompilationPurpose::Selectors && result.published {
+            if matches!(target, Compilation::Selectors(_)) && result.published {
                 document.document_core().bump_style_environment_version();
             }
             if result.declares_transitions {
@@ -425,11 +437,9 @@ fn compile_rules_into(
     let publication = NativeStylePublication { host, sheet: sheet_id };
     with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
         // SAFETY: The publication names the live host of the document and a sheet of its engine.
-        unsafe { style_sheet_compile(sheet, rule_identity, purpose, environment, compilation, &publication) };
+        unsafe { style_sheet_compile(sheet, target, environment, compilation, &publication) }
     });
-    // OPTIMIZATION: The layer order is made from every rule of every sheet of the scope. Rules that name no layer leave
-    //               it as it is.
-    if purpose == NativeCompilationPurpose::Rules && may_name_layers == MayNameLayers::Yes {
+    if may_name_layers == MayNameLayers::Yes {
         publish_layer_order_for_sheet(sheet, document);
     }
 }
@@ -482,6 +492,16 @@ fn for_each_document_with_engine_copy(sheet: &NativeStyleSheet, mut callback: im
 
 pub(super) fn flush_deferred_style_change_events_for_sheet(sheet: &NativeStyleSheet) {
     for_each_document_with_engine_copy(sheet, flush_deferred_style_change_event);
+}
+
+/// Has the next style update of each document that uses `sheet` take in an edit of its rules.
+fn note_rule_edit(sheet: &NativeStyleSheet) {
+    if sheet.constructed() && sheet.engine.owners.is_empty() {
+        return;
+    }
+    for_each_document_with_engine_copy(sheet, |document| {
+        host_of(document).engine_memo().note_sheet_input(document);
+    });
 }
 
 fn sheet_can_share_compiled_style_sheet(sheet: &NativeStyleSheet) -> bool {
@@ -582,12 +602,21 @@ fn stop_sharing_compiled_style_sheet(main_thread: &mut crate::stage::MainThread<
             record_stylesheet_conditions(sheet.compiled_sheet().as_deref(), sheet, owner, sheet.conditions_hold());
         }
     });
+    // The names of anonymous layers come from the identities of their rules, and a function is looked up by the identity
+    // of its rule. Both differ in the shared program.
+    if crate::css::rule::read::rule_list_has_anonymous_layer(sheet.rules())
+        || crate::css::rule::read::rule_list_has_function(sheet.rules())
+    {
+        sheet.engine.drop_rule_cache();
+        super::scope_sheets::invalidate_rule_caches_of_owners_after_edit(sheet, false);
+    }
     true
 }
 
 /// Stops `sheet` sharing a program, which compiles it anew, or else calls `change` with the host of each document whose
 /// engine holds a copy of it and its sheet number there, once the document flushed what it defers.
 fn for_each_engine_copy(sheet: &NativeStyleSheet, mut change: impl FnMut(&DocumentHost, NodeRef, u32)) {
+    note_rule_edit(sheet);
     // SAFETY: Sheets are recorded on the main thread.
     if stop_sharing_compiled_style_sheet(&mut unsafe { main_thread() }, sheet) {
         return;
@@ -699,15 +728,7 @@ pub(super) fn record_stylesheet_attached(
     }
     // NB: The rules of a sheet that shares its program were compiled as it began to share it.
     if !sheet.shares_compiled_style_sheet() {
-        compile_rules_into(
-            host,
-            document,
-            sheet_id,
-            sheet,
-            0,
-            NativeCompilationPurpose::Rules,
-            MayNameLayers::Yes,
-        );
+        compile_rules_into(host, document, sheet_id, sheet, Compilation::Sheet, MayNameLayers::Yes);
     }
 
     // OPTIMIZATION: Until a document's first style update, the render owner has nothing else to do for it, so it takes
@@ -730,15 +751,7 @@ pub(super) fn record_view_transition_sheet_attached(sheet: &NativeStyleSheet, do
     let sheet_id = super::rule_writes::add_sheet(host, CascadeOrigin::UserAgent);
     set_sheet_id_for(host, sheet, sheet_id);
     attach_sheet(host, sheet_id, TreeScopeID::DOCUMENT, 0);
-    compile_rules_into(
-        host,
-        document,
-        sheet_id,
-        sheet,
-        0,
-        NativeCompilationPurpose::Rules,
-        MayNameLayers::No,
-    );
+    compile_rules_into(host, document, sheet_id, sheet, Compilation::Sheet, MayNameLayers::No);
 }
 
 pub(super) fn record_stylesheet_rule_conditions(
@@ -907,7 +920,7 @@ pub(crate) fn evaluate_media_queries(sheet: &NativeStyleSheet, document: NodeRef
     let mut conditions = Vec::new();
     with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
         result = sheet.with_document_media_state(&host.sheet_inputs().media_states_token, |state| {
-            sheet.evaluate_media_queries(environment.borrow(), state, &mut |identity, holds| {
+            sheet.evaluate_media_queries(environment, state, &mut |identity, holds| {
                 conditions.push((identity, holds));
             })
         });
@@ -991,26 +1004,15 @@ pub fn set_disabled(_: impl OnMainThread, sheet: &NativeStyleSheet, disabled: bo
     invalidate_owners(sheet);
 }
 
-// A rule arrived in `sheet`: `rule`, or the rules of the sheet the import rule `identity` names loaded. Compile it, and
-// everything it brings with it, into the position it holds.
-pub(super) fn record_rule_inserted(sheet: &NativeStyleSheet, rule: Option<&NativeRule>, identity: u64) {
-    let Some(sheet) = sheet.compiled_sheet() else {
+fn record_rule_inserted(sheet: &NativeStyleSheet, rule: &NativeRule, index: usize, may_name_layers: MayNameLayers) {
+    let Some(root) = sheet.compiled_sheet() else {
         return;
     };
-    let sheet = &*sheet;
-    let (identity, changes_environment, may_name_layers) = match rule {
-        Some(rule) => (
-            RuleRef::Materialized(rule).identity(),
-            RuleRef::Materialized(rule).change_needs_style_environment_bump(),
-            if crate::css::rule::is_style_rule_without_child_rules(rule) {
-                MayNameLayers::No
-            } else {
-                MayNameLayers::Yes
-            },
-        ),
-        None => (identity, true, MayNameLayers::Yes),
+    let Some(insertion) = Insertion::locate(&root, sheet, rule.parent(), index) else {
+        return;
     };
-    for_each_engine_copy(sheet, |host, document, sheet_id| {
+    let changes_environment = RuleRef::Materialized(rule).change_needs_style_environment_bump();
+    for_each_engine_copy(&root, |host, document, sheet_id| {
         if changes_environment {
             document.document_core().bump_style_environment_version();
         }
@@ -1018,9 +1020,8 @@ pub(super) fn record_rule_inserted(sheet: &NativeStyleSheet, rule: Option<&Nativ
             host,
             document,
             sheet_id,
-            sheet,
-            identity,
-            NativeCompilationPurpose::Rules,
+            &root,
+            Compilation::Insertion(&insertion),
             may_name_layers,
         );
     });
@@ -1032,10 +1033,12 @@ fn record_rule_removed(
     sheet_it_left: &NativeStyleSheet,
     rule: &NativeRule,
     detached_import: Option<&NativeStyleSheet>,
+    may_name_layers: MayNameLayers,
 ) {
     let compiled_sheet = sheet_it_left.compiled_sheet();
     // SAFETY: Sheets are recorded on the main thread.
     let mut main_thread = unsafe { main_thread() };
+    note_rule_edit(sheet_it_left);
     if stop_sharing_compiled_style_sheet(&mut main_thread, sheet_it_left) {
         return;
     }
@@ -1045,6 +1048,7 @@ fn record_rule_removed(
         let sheet_id = compiled_sheet
             .as_ref()
             .map_or(0, |compiled_sheet| sheet_id_for(host, compiled_sheet));
+        let mut layers_changed = false;
         super::bridge::remove_native_rule(
             host,
             sheet_it_left,
@@ -1059,12 +1063,14 @@ fn record_rule_removed(
                     invalidate_counter_style_caches(sheet_it_left, Some(document));
                 }
             },
-            |declares_layer| {
-                if declares_layer {
-                    publish_layer_order_for_sheet(sheet_it_left, document);
-                }
-            },
+            |declares_layer| layers_changed |= declares_layer,
         );
+        if may_name_layers == MayNameLayers::Yes
+            && layers_changed
+            && let Some(root) = &compiled_sheet
+        {
+            publish_layer_order_for_sheet(root, document);
+        }
     });
 }
 
@@ -1087,9 +1093,8 @@ fn record_rule_selector_changed(sheet: &NativeStyleSheet, rule: &NativeRule) {
             document,
             sheet_id,
             sheet,
-            identity,
-            NativeCompilationPurpose::Selectors,
-            MayNameLayers::Yes,
+            Compilation::Selectors(identity),
+            MayNameLayers::No,
         );
     });
 }
@@ -1102,6 +1107,7 @@ fn record_rule_declarations_changed(sheet: &NativeStyleSheet, rule: &NativeRule)
         return;
     };
     let sheet = &*sheet;
+    note_rule_edit(sheet);
     if stop_sharing_compiled_style_sheet(&mut main_thread, sheet) {
         return;
     }
@@ -1123,17 +1129,19 @@ fn record_rule_declarations_changed(sheet: &NativeStyleSheet, rule: &NativeRule)
     });
 }
 
-/// `rule` left the rules of `sheet`, which detached `detached_import` as it did.
+/// `detached_import` keeps the imported sheet alive while its rules leave the cascade.
 pub fn rule_removed(
-    _: impl OnMainThread,
+    cx: impl OnMainThread,
     sheet: &NativeStyleSheet,
+    index: usize,
     rule: &NativeRule,
     detached_import: Option<&NativeStyleSheet>,
 ) {
     let sheet = &*sheet.retained();
-    record_rule_removed(sheet, rule, detached_import);
-    invalidate_owners(sheet);
-    sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    if rule.rule_type == NativeRuleType::Import {
+        sheet_imports::remove_import(&mut MainThread::of(cx), sheet, rule);
+    }
+    rule_edited(sheet, None, index, rule, false, detached_import);
 }
 
 /// What `rule`, a rule of `sheet`, declares changed.
@@ -1150,15 +1158,6 @@ pub fn rule_declarations_changed(_: impl OnMainThread, sheet: &NativeStyleSheet,
     invalidate_owners(sheet);
     if rule_type == NativeRuleType::FontFace {
         sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
-    }
-    // NB: The position options of boxes are made from the @position-try rules a scope publishes as it builds its rule
-    //     cache, and a change to a rule's declarations leaves no other style work that would build it.
-    if rule_type == NativeRuleType::PositionTry {
-        let mut index = 0;
-        while index < sheet.engine.owners.len() {
-            super::scope_sheets::build_rule_cache_if_needed(sheet.engine.owners.get(index));
-            index += 1;
-        }
     }
 }
 
@@ -1190,23 +1189,56 @@ pub fn media_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule_media:
     }
 }
 
-/// Drops what the sheet collected of its rules, and collects its imports anew.
-fn recalculate_rule_caches(cx: impl OnMainThread, sheet: &NativeStyleSheet) {
-    sheet.engine.drop_rule_cache();
-    sheet_imports::collect_imports(&mut MainThread::of(cx), sheet);
+#[derive(Default)]
+struct RuleDependencies {
+    media: bool,
+    layers: bool,
+    fonts: bool,
+    cache: bool,
+    counter_styles: bool,
 }
 
-/// The rules of `sheet` changed through its rule list.
-pub fn rules_changed(cx: impl OnMainThread, sheet: &NativeStyleSheet) {
-    recalculate_rule_caches(cx, sheet);
+impl RuleDependencies {
+    fn include(&mut self, rule: RuleRef<'_>) {
+        use NativeRuleType::*;
+        match rule.rule_type() {
+            Import => {
+                self.media = true;
+                self.layers = true;
+                self.fonts = true;
+                self.cache = true;
+                self.counter_styles = true;
+            }
+            LayerBlock | LayerStatement => self.layers = true,
+            Media => self.media = true,
+            FontFace | FontFeatureValues | FontPaletteValues => self.fonts = true,
+            CounterStyle => {
+                self.cache = true;
+                self.counter_styles = true;
+            }
+            Property | Function | Keyframes | StartingStyle | PositionTry => self.cache = true,
+            _ => {}
+        }
+        let _ = rule.visit_children(&mut |child| {
+            self.include(child);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
 }
 
-/// Whether `rule` is a `@media` rule, or holds one at any depth.
-fn holds_media_rule(rule: RuleRef<'_>) -> bool {
-    rule.rule_type() == NativeRuleType::Media
+fn mentions_dark_scheme(
+    rule: RuleRef<'_>,
+    environment: crate::css::parser::query_parser::MediaEnvironment<'_>,
+) -> bool {
+    (rule.rule_type() == NativeRuleType::Media
+        && rule
+            .media_data()
+            .queries
+            .iter()
+            .any(|query| query.matches_dark_color_scheme(environment)))
         || rule
             .visit_children(&mut |child| {
-                if holds_media_rule(child) {
+                if mentions_dark_scheme(child, environment) {
                     std::ops::ControlFlow::Break(())
                 } else {
                     std::ops::ControlFlow::Continue(())
@@ -1215,35 +1247,116 @@ fn holds_media_rule(rule: RuleRef<'_>) -> bool {
             .is_break()
 }
 
-/// `rule` arrived in the rules of `sheet`.
-pub fn rule_inserted(cx: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
-    let sheet = &*sheet.retained();
-    recalculate_rule_caches(cx, sheet);
-    record_rule_inserted(sheet, Some(rule), 0);
-    // OPTIMIZATION: A style rule or a keyframes rule arriving in a style element's own sheet changes only which rules
-    //               the scope holds, so dropping the rule cache is enough. Anything else can change what the sheet as
-    //               a whole contributes, which is what invalidate_owners() reads anew.
-    // NB: The media queries of a `@media` rule nested in the style rule are evaluated now, as the sheet's are: a later
-    //     evaluation tells what changed by what they evaluated to before it.
-    // OPTIMIZATION: A style rule that holds no rule defines nothing the rule cache of a scope collects, so the cache
-    //               stands. A page that makes its style rules as it runs inserts one such rule after another.
-    let style_element_sheet = !sheet.constructed()
-        && sheet.engine.owner_node().is_some_and(|node| {
-            node.class_id()
-                .is_a(crate::dom::node_class::NodeClassId::HTMLStyleElement)
+fn evaluate_inserted_media(sheet: &NativeStyleSheet, rule: RuleRef<'_>) {
+    for_each_document_with_engine_copy(sheet, |document| {
+        if sheet.media_state() == NativeStyleSheetMediaState::Unevaluated
+            && !sheet.flag(NativeStyleSheetFlag::Disabled)
+            && !sheet.engine.owners.is_empty()
+        {
+            evaluate_media_queries(sheet, document);
+        }
+        let host = host_of(document);
+        with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
+            let mut owner = Some(sheet.retained());
+            while let Some(current) = owner {
+                current.with_document_media_state(&host.sheet_inputs().media_states_token, |state| {
+                    sheet.evaluate_inserted_media(environment, state, rule);
+                });
+                owner = current.parent();
+            }
         });
-    if !style_element_sheet
-        || !matches!(
-            RuleRef::Materialized(rule).rule_type(),
-            NativeRuleType::Keyframes | NativeRuleType::Style
-        )
-        || holds_media_rule(RuleRef::Materialized(rule))
-    {
-        invalidate_owners(sheet);
-    } else if !crate::css::rule::is_style_rule_without_child_rules(rule) {
-        super::scope_sheets::invalidate_rule_caches_of_owners(sheet);
+    });
+}
+
+fn rule_edited(
+    sheet: &NativeStyleSheet,
+    parent: Option<&NativeRule>,
+    index: usize,
+    rule: &NativeRule,
+    inserted: bool,
+    detached_import: Option<&NativeStyleSheet>,
+) {
+    let view = RuleRef::Materialized(rule);
+    let mut dependencies = RuleDependencies::default();
+    if matches!(
+        rule.rule_type,
+        NativeRuleType::LayerBlock | NativeRuleType::LayerStatement
+    ) {
+        let _ = view.visit_children(&mut |child| {
+            dependencies.include(child);
+            std::ops::ControlFlow::Continue(())
+        });
+        let list = parent.map_or_else(|| sheet.rules(), |parent| parent.children.get().unwrap().as_ref());
+        dependencies.layers |= crate::css::rule::mutation::layer_order_can_change(list, index, inserted, view);
+    } else {
+        dependencies.include(view);
     }
-    sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    if dependencies.media {
+        if inserted {
+            evaluate_inserted_media(sheet, view);
+        } else {
+            let mut owner = Some(sheet.retained());
+            while let Some(current) = owner {
+                current.forget_rule_media(view, detached_import);
+                owner = current.parent();
+            }
+        }
+        if !dependencies.cache && !dependencies.layers {
+            for_each_document_with_engine_copy(sheet, |document| {
+                with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
+                    if mentions_dark_scheme(view, environment) {
+                        super::document_style::forget_matching_dark_color_scheme_query(document);
+                    }
+                });
+            });
+        }
+    }
+    let layers = if dependencies.layers {
+        MayNameLayers::Yes
+    } else {
+        MayNameLayers::No
+    };
+    // SAFETY: A rule that contains a rule is live while it does.
+    if let Some(function) = parent.and_then(|parent| unsafe { crate::css::rule::containing_function(parent).as_ref() })
+    {
+        record_rule_declarations_changed(sheet, function);
+        dependencies.cache = true;
+    } else if inserted {
+        record_rule_inserted(sheet, rule, index, layers);
+    } else {
+        record_rule_removed(sheet, rule, detached_import, layers);
+    }
+    if dependencies.cache || dependencies.layers || parent.is_some_and(in_starting_style) {
+        let mut owner = Some(sheet.retained());
+        while let Some(current) = owner {
+            current.engine.drop_rule_cache();
+            owner = current.parent();
+        }
+        super::scope_sheets::invalidate_rule_caches_of_owners_after_edit(sheet, dependencies.counter_styles);
+    }
+    if dependencies.fonts || dependencies.layers {
+        sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    }
+}
+
+fn in_starting_style(rule: &NativeRule) -> bool {
+    rule.rule_type == NativeRuleType::StartingStyle || rule.parent().as_deref().is_some_and(in_starting_style)
+}
+
+pub fn rule_inserted(cx: impl OnMainThread, sheet: &NativeStyleSheet, index: usize, rule: &Rc<NativeRule>) {
+    let sheet = &*sheet.retained();
+    let import = (rule.rule_type == NativeRuleType::Import).then(|| sheet_imports::collect_import(sheet, rule.clone()));
+    rule_edited(sheet, None, index, rule, true, None);
+    if let Some(import) = import {
+        import.fetch(&mut MainThread::of(cx));
+    }
+}
+
+pub(super) fn import_loaded(sheet: &NativeStyleSheet, rule: &NativeRule) {
+    if let Some(index) = sheet.rules().position_of(rule.identity) {
+        evaluate_inserted_media(sheet, RuleRef::Materialized(rule));
+        record_rule_inserted(sheet, rule, index, MayNameLayers::Yes);
+    }
 }
 
 /// `inserted` arrived in, or `removed` left, the child rules of `parent`, a rule of `sheet`.
@@ -1251,21 +1364,14 @@ pub fn nested_rules_changed(
     _: impl OnMainThread,
     sheet: &NativeStyleSheet,
     parent: &NativeRule,
+    index: usize,
     inserted: Option<&NativeRule>,
     removed: Option<&NativeRule>,
 ) {
     let sheet = &*sheet.retained();
-    let function = crate::css::rule::containing_function(parent);
-    // SAFETY: A rule that contains a rule is live while it does.
-    if let Some(function) = unsafe { function.as_ref() } {
-        record_rule_declarations_changed(sheet, function);
-    } else if let Some(inserted) = inserted {
-        record_rule_inserted(sheet, Some(inserted), 0);
-    } else if let Some(removed) = removed {
-        record_rule_removed(sheet, removed, None);
+    if let Some(rule) = inserted.or(removed) {
+        rule_edited(sheet, Some(parent), index, rule, inserted.is_some(), None);
     }
-    invalidate_owners(sheet);
-    sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
 }
 
 /// The keyframes of `rule`, a keyframes rule of `sheet`, changed.
@@ -1277,12 +1383,18 @@ pub fn keyframes_rule_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, ru
 /// `rule`, a keyframes rule of `sheet`, is about to change its name, after which [`keyframes_rule_renamed`] follows.
 pub fn keyframes_rule_will_rename(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
     if let Some(sheet) = sheet.compiled_sheet() {
-        record_rule_removed(&sheet, rule, None);
+        record_rule_removed(&sheet, rule, None, MayNameLayers::No);
     }
 }
 
 pub fn keyframes_rule_renamed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
-    record_rule_inserted(sheet, Some(rule), 0);
+    let parent = rule.parent();
+    let list = parent
+        .as_ref()
+        .map_or_else(|| sheet.rules(), |parent| parent.children.get().unwrap().as_ref());
+    if let Some(index) = list.position_of(rule.identity) {
+        record_rule_inserted(sheet, rule, index, MayNameLayers::No);
+    }
     invalidate_owners(sheet);
 }
 
@@ -1295,15 +1407,7 @@ pub fn counter_style_rule_changed(_: impl OnMainThread, sheet: &NativeStyleSheet
 pub(super) fn record_rules_replaced(sheet: &NativeStyleSheet) {
     for_each_engine_copy(sheet, |host, document, sheet_id| {
         super::rule_writes::begin_sheet_rules_replacement(host, sheet_id);
-        compile_rules_into(
-            host,
-            document,
-            sheet_id,
-            sheet,
-            0,
-            NativeCompilationPurpose::Rules,
-            MayNameLayers::Yes,
-        );
+        compile_rules_into(host, document, sheet_id, sheet, Compilation::Sheet, MayNameLayers::Yes);
         let declaration_block = host.next_declaration_block_version();
         if let Some(sheet) = sheet_number(sheet_id) {
             queue_style_change(
@@ -1358,15 +1462,7 @@ pub(super) fn attach_non_author_sheet(
     }
     let sheet_id = super::rule_writes::add_sheet(host, origin);
     attach_sheet(host, sheet_id, TreeScopeID::DOCUMENT, successor);
-    compile_rules_into(
-        host,
-        document,
-        sheet_id,
-        sheet,
-        0,
-        NativeCompilationPurpose::Rules,
-        MayNameLayers::Yes,
-    );
+    compile_rules_into(host, document, sheet_id, sheet, Compilation::Sheet, MayNameLayers::Yes);
     sheet_id
 }
 
@@ -1388,15 +1484,9 @@ mod ffi_test_stubs {
         std::ptr::null()
     }
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_lend_media_environment(
-        _: &NodeCell,
-        _: MediaEnvironmentReaders,
-        _: *mut c_void,
-        _: unsafe extern "C" fn(*mut c_void, FfiMediaEnvironment<'_>),
-    ) {
+    extern "C" fn web_css_media_features(_: &NodeCell, _: *mut MediaFeatureEnvironment) -> bool {
+        false
     }
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_note_matching_dark_color_scheme_query(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_streams_rule_writes(_: &NodeCell) -> bool {
         false

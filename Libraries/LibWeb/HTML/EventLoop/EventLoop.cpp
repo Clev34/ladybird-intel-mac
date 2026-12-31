@@ -12,7 +12,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Animations/RecordHandles.h>
+#include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -20,7 +20,6 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/EventTiming/EventTiming.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/EventLoop/ClockPlan.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
@@ -134,6 +133,19 @@ void note_rendering_trace_event(StringView event)
 {
     main_thread_event_loop().note_rendering_trace_event(event);
 }
+
+}
+
+namespace Web {
+
+void Animations::RustFFI::web_animation_note_rendering_trace_event(u8 const* event, size_t length)
+{
+    HTML::note_rendering_trace_event(StringView { event, length });
+}
+
+}
+
+namespace Web::HTML {
 
 void EventLoop::visit_edges(Visitor& visitor)
 {
@@ -933,7 +945,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
         return held_tasks;
     if (lanes_wait(document))
         return held_tasks;
-    if (Animations::RustFFI::animations_document_timelines_hold_rendering_update_tasks(&document.document_animations(), style_taken_in == StyleTakenIn::Yes))
+    if (Animations::RustFFI::animations_document_timelines_hold_rendering_update_tasks(&document, style_taken_in == StyleTakenIn::Yes))
         return held_tasks;
     if (style_taken_in == StyleTakenIn::No && style_update_may_start_transitions(document))
         return held_tasks;
@@ -1250,7 +1262,7 @@ void EventLoop::update_the_rendering()
 
     // 10. For each doc of docs, evaluate media queries and report changes for doc. [CSSOMVIEW]
     for (auto& document : docs) {
-        document->evaluate_media_queries_and_report_changes();
+        web_media_query_lists_evaluate_and_report_changes(*document);
     }
 
     // 11. For each doc of docs, update animations and send events for doc, passing in relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp [WEBANIMATIONS]
@@ -1273,7 +1285,7 @@ void EventLoop::update_the_rendering()
 
     // AD-HOC: Marquee elements move their contents in each rendering update, as animations do.
     for (auto& document : docs)
-        document->run_marquee_frames(relative_frame_timestamp_for(*document));
+        DOM::RustFFI::rust_html_run_marquee_frames(document.ptr(), relative_frame_timestamp_for(*document));
 
     // 12. For each doc of docs, run the fullscreen steps for doc. [FULLSCREEN]
     for (auto& document : docs) {
@@ -1505,54 +1517,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
     // AD-HOC: This was step 7.14.1 at the time the CSS web-animations spec was written, but it has since been
     //         moved, see https://github.com/w3c/csswg-drafts/issues/12120
 
-    bool requires_style_and_layout_update = false;
-
-    TemporaryExecutionContext context { document.relevant_settings_object() };
-
-    // NB: The animations that name their timeline find the timelines that style update and layout declared. An
-    //     animation that moved to another timeline takes its time from it in this frame, so the timelines update their
-    //     current time and style and layout run again.
-    bool animations_changed_timeline = false;
-    {
-        // NB: The animations stay alive while their timelines are looked up, which can run script.
-        GC::RootVector<Animations::AnimationRef> animations;
-        Animations::RustFFI::FfiNamedTimelinesHost host {
-            .context = &animations,
-            .timeline_declarations_generation = document.timeline_declarations_generation(),
-            .keep_alive = Animations::web_animation_keep_alive_in,
-            .in_execution_context = Animations::web_animation_in_execution_context,
-            .perform = Animations::web_animation_perform_host_effect,
-        };
-        animations_changed_timeline = Animations::RustFFI::animations_document_update_named_timelines(&document, &host);
-    }
-    if (animations_changed_timeline)
-        requires_style_and_layout_update = true;
-
-    {
-        // NB: The animations the timelines update stay alive through it, which can run script.
-        GC::RootVector<Animations::AnimationRef> updated_animations;
-        Animations::RustFFI::FfiTimelineAnimationsHost host {
-            .context = &updated_animations,
-            .keep_alive = Animations::web_animation_keep_alive_in,
-            .perform = Animations::web_animation_perform_host_effect,
-        };
-        // https://drafts.csswg.org/scroll-animations-1/#stale-timelines
-        auto update = animations_changed_timeline ? Animations::RustFFI::FfiTimelinesUpdate::ScrollTimelines : Animations::RustFFI::FfiTimelinesUpdate::StaleScrollTimelines;
-        if (Animations::RustFFI::animations_document_update_timelines(&document.document_animations(), update, &host))
-            requires_style_and_layout_update = true;
-    }
-
-    if (requires_style_and_layout_update)
-        document.update_layout(DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate);
-}
-
-static void run_pending_css_play_tasks_of(DOM::Document& document, Animations::RustFFI::EndsRenderingUpdate ends_rendering_update = Animations::RustFFI::EndsRenderingUpdate::Yes)
-{
-    // NB: A play task resolves the animation's ready promise.
-    TemporaryExecutionContext execution_context { document.relevant_settings_object() };
-    // NB: Running a play task can run script, which the animations stay alive through.
-    GC::RootVector<Animations::AnimationRef> pending_css_animations;
-    Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document.document_animations(), ends_rendering_update, &pending_css_animations, Animations::web_animation_keep_alive_in, Animations::web_animation_perform_host_effect);
+    Animations::RustFFI::animations_document_update_stale_timelines(&document, document.timeline_declarations_generation());
 }
 
 // Steps 17 to 23 of updating the rendering, once step 16 has laid out every doc of docs.
@@ -1570,7 +1535,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     //         A transition the compositor may run stays pending, as it keeps the time of its style change event to
     //         start at.
     for (auto& document : docs)
-        run_pending_css_play_tasks_of(*document);
+        Animations::RustFFI::animations_document_run_pending_css_play_tasks(document.ptr(), Animations::RustFFI::EndsRenderingUpdate::Yes);
 
     // 17. For each doc of docs, if the focused area of doc is not a focusable area, then run the focusing steps for doc's viewport, and set doc's relevant global object's navigation API's focus changed during ongoing navigation to false.
     for (auto& document : docs) {
@@ -1734,7 +1699,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         // A same-process iframe's document presents into a compositor context of its own, whose lane ticks its
         // animations and hovers what the lane of the document around it hands it of the pointer.
         bool const plans = may_plan && navigable && (navigable->is_local_root() || navigable->has_compositor_context()) && navigable->active_document().ptr() == document.ptr();
-        if (!seal_clock_plan(*document, plans, update_serial))
+        if (!document->layout_node_arena_if_created() || !Layout::RustFFI::rust_html_seal_clock_plan(document.ptr(), plans, update_serial))
             continue;
         navigable->arm_clock_lane(LocalNavigable::TickNow::No);
         if (!m_navigables_with_clock_lanes.contains_slow(GC::Ref { *navigable }))
@@ -1756,7 +1721,7 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
         return Blocker::SizeDependentStartingStyle;
     if (document.has_boxes_with_auto_content_visibility())
         return Blocker::ContentVisibilityAuto;
-    if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
+    if (Animations::RustFFI::animations_document_has_scroll_timelines(&document))
         return Blocker::ScrollTimeline;
     return Blocker::None;
 }
@@ -1902,7 +1867,7 @@ void EventLoop::did_drain_style_update_beside_rendering_update(DOM::Document& do
     m_rendering_update_in_flight->script_read_style_beside = true;
     // The reactions to the promises this resolves run no script amid the style update that drains this one.
     defer_microtask_checkpoints();
-    run_pending_css_play_tasks_of(document, Animations::RustFFI::EndsRenderingUpdate::No);
+    Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document, Animations::RustFFI::EndsRenderingUpdate::No);
     resume_microtask_checkpoints();
 }
 
@@ -1911,7 +1876,7 @@ void EventLoop::note_script_ran_beside_rendering_update_in_flight()
     if (!m_rendering_update_in_flight)
         return;
     m_rendering_update_in_flight->script_ran_beside = true;
-    Animations::RustFFI::animations_document_set_css_animations_begin(&m_rendering_update_in_flight->document().document_animations(), Animations::RustFFI::CssAnimationsBegin::AfterTheUpdateInFlight);
+    Animations::RustFFI::animations_document_set_css_animations_begin(&m_rendering_update_in_flight->document(), Animations::RustFFI::CssAnimationsBegin::AfterTheUpdateInFlight);
 }
 
 bool EventLoop::has_rendering_update_in_flight_of(DOM::Document const& document) const
@@ -2076,7 +2041,7 @@ bool EventLoop::end_rendering_update_after_first_style_update()
         TemporaryChange running { m_running_rendering_task, true };
         Layout::ForcedReadScope read { document };
         document.drain_flown_style_update(read);
-        run_pending_css_play_tasks_of(document);
+        Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document, Animations::RustFFI::EndsRenderingUpdate::Yes);
     }
     set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
     document.page().client().request_frame();
@@ -2096,7 +2061,7 @@ void EventLoop::take_in_style_written_beside_rendering_update(RenderingUpdateInF
     if (!update.script_ran_beside || !document.navigable() || document.navigable()->active_document().ptr() != &document)
         return;
     auto begin = [&](Animations::RustFFI::CssAnimationsBegin css_animations_begin) {
-        return Animations::RustFFI::animations_document_set_css_animations_begin(&document.document_animations(), css_animations_begin);
+        return Animations::RustFFI::animations_document_set_css_animations_begin(&document, css_animations_begin);
     };
     auto began = begin(Animations::RustFFI::CssAnimationsBegin::InTheNextUpdate);
     // NB: This is asked before the style that flew is taken in, which may leave style to update itself, as for the boxes it
@@ -2279,7 +2244,6 @@ void web_html_notify_about_rejected_promises(EventLoop&);
 void web_html_notify_about_rejected_promises_of_settings_object(EnvironmentSettingsObject&);
 void web_html_flush_rendering_pending();
 DOM::Document* web_html_decoded_svg_responsible_document(EnvironmentSettingsObject&);
-void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*steps)(void*));
 }
 
 static_assert(sizeof(MicrotaskCheckpointState) == 48);
@@ -2325,12 +2289,6 @@ DOM::Document* web_html_decoded_svg_responsible_document(EnvironmentSettingsObje
 {
     auto document = settings_object.responsible_document();
     return document && document->is_decoded_svg() ? document.ptr() : nullptr;
-}
-
-void web_html_run_in_decoded_svg_document(DOM::Document& document, void* context, void (*steps)(void*))
-{
-    SVG::ScopedSVGImageDocument scope { document, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
-    steps(context);
 }
 
 // Step 4 of https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
@@ -2666,6 +2624,16 @@ void web_html_event_loop_discard_further_tasks(EventLoop& event_loop)
 void web_html_event_loop_destroy_once_script_has_finished(EventLoop& event_loop)
 {
     event_loop.destroy_once_script_has_finished();
+}
+
+}
+
+namespace Web {
+
+void DOM::RustFFI::web_html_run_in_decoded_svg_document(void* document, void* context, void (*steps)(void*))
+{
+    SVG::ScopedSVGImageDocument scope { *static_cast<DOM::Document*>(document), SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+    steps(context);
 }
 
 }

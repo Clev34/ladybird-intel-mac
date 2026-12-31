@@ -29,11 +29,12 @@ use liburl_rust::url::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::anchor_name_map::AnchorNameMapField;
+use super::attributes::SharedElementDataField;
 use super::direct_getters::Field;
 use super::document_highlights::DocumentHighlightsField;
 use super::document_shadow_roots::ShadowRootLists;
 use super::element_tree_positions::ElementTreePositionsField;
-use super::event_target::EventTargetMember;
+use super::event_target::{EventTargetMember, EventTargetRef};
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
 use super::selector_query::SelectorQueryCacheField;
@@ -42,10 +43,11 @@ use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
 use super::subtree_insertion_scope::SubtreeInsertionScopeField;
-use super::trace::ForeignCellMember;
 use super::trace::WrappableMember;
+use super::trace::{ForeignCellMember, InterfaceObjectMember};
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
+use crate::animations::document_animations::DocumentAnimationsField;
 use crate::css::style::document_style::DocumentStyleField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
@@ -455,7 +457,7 @@ impl ElementMember {
 
     /// Stores `element`, or null, as GC::Member's assignment does, through the write barrier hook.
     #[inline(always)]
-    pub(super) fn set(&self, element: Option<NodePointer>) {
+    pub(crate) fn set(&self, element: Option<NodePointer>) {
         let compressed = element.map_or(0, NodePointer::compressed);
         store_member(&self.0, compressed);
     }
@@ -480,10 +482,8 @@ impl WindowMember {
     }
 }
 
-/// A field that holds a selection, laid out as C++'s GC::Member<Selection::Selection>, which is what C++ sees it as.
-#[derive(Trace)]
-#[repr(transparent)]
-pub struct SelectionMember(WrappableMember);
+/// The name of the type that C++ sees the field as, see build.rs.
+type InterfaceCellMember = InterfaceObjectMember;
 
 /// Laid out as C++'s GC::Member<HTML::DOMStringList>.
 #[derive(Trace)]
@@ -763,8 +763,8 @@ pub const DOCUMENT_EDITING_RUNNING_COMMAND_ACTION: u8 = 1 << 7;
 /// set. Whether a registry is scoped never changes, so this changes only with the registry.
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
 pub const DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL: u8 = 1 << 0;
-/// Whether the user has edited the document, which C++ sets as it records the first user edit, see
-/// DOM::Document::did_make_user_edit(). It is never cleared.
+/// Whether the user has edited the document, see did_make_user_edit() of editing/document_editing.rs. It is never
+/// cleared.
 pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
 /// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
 /// which Rust keeps.
@@ -994,6 +994,14 @@ pub enum DocumentReadyState {
     Complete,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageDarkness {
+    Unknown,
+    Light,
+    Dark,
+}
+
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
 /// of it.
 /// https://dom.spec.whatwg.org/#interface-document
@@ -1047,12 +1055,14 @@ pub struct DocumentCore {
     heap: usize,
     /// The document's editing history, spellchecker and writing suggestions, see editing/document_editing.rs.
     editing: DocumentEditingField,
+    /// What the document knows of the animations associated with its elements.
+    animations: DocumentAnimationsField,
     /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
     parser_end_state: EndStateField,
-    /// The selection associated with the document, which C++ makes as it initializes the document, and which never
-    /// changes after, see selection/core.rs.
+    /// The selection associated with the document, whatever its browsing context, which the bindings make as C++
+    /// initializes the document, and which never changes after, see selection/core.rs.
     /// https://w3c.github.io/selection-api/#dfn-selection
-    selection: SelectionMember,
+    pub(crate) selection: InterfaceCellMember,
     /// The custom element registry of the document, in what was padding after the selection.
     /// https://dom.spec.whatwg.org/#document-custom-element-registry
     custom_element_registry: CustomElementRegistryMember,
@@ -1064,7 +1074,7 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
     unload_counter: Cell<u32>,
     /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
-    cursor_blink_cycle_start_time_ns: Cell<i64>,
+    pub(super) cursor_blink_cycle_start_time_ns: Cell<i64>,
     /// The tree positions of the document's elements, see element_tree_positions.rs.
     #[gc(untraced = "the positions hold no cells")]
     element_tree_positions: ElementTreePositionsField,
@@ -1140,6 +1150,7 @@ pub struct DocumentCore {
     deferred_parser_start: ParserStartMember,
     parser_start_hold_cap: TimerMember,
     active_refresh_timer: TimerMember,
+    pub(crate) http_status: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     #[gc(untraced = "the times hold no cells")]
     load_timing_info: Cell<DocumentLoadTimingInfo>,
@@ -1255,12 +1266,16 @@ pub struct DocumentCore {
     needs_to_call_page_did_load: Cell<bool>,
     /// Whether the event loop has updated the rendering of the document.
     has_been_rendered: Cell<bool>,
+    video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
     /// The DOCUMENT_STYLE_UPDATE_* flags.
     style_update_flags: Cell<u8>,
     /// The viewport axes whose readers were invalidated since the last style update, as StyleEnvironmentChange.
     invalidated_viewport_axes: Cell<u8>,
+    /// Whether the page is dark as it is, as force dark last saw it.
+    #[gc(untraced = "a darkness holds no cells")]
+    pub(crate) page_darkness: Cell<PageDarkness>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     #[gc(untraced = "an origin holds no cells")]
     pub(crate) internal_ancestor_origin_objects_list: OptionalOriginListField,
@@ -1273,6 +1288,8 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
     #[gc(untraced = "a session history entry holds no cells")]
     pub(crate) latest_entry: SessionHistoryEntryField,
+    #[gc(untraced)]
+    pub(super) shared_element_data: SharedElementDataField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -1286,7 +1303,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 832);
+const _: () = assert!(size_of::<DocumentCore>() == 848);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1317,8 +1334,9 @@ impl DocumentCore {
             style_engine_host: StyleEngineHostField::null(),
             heap: heap.expose_provenance(),
             editing: DocumentEditingField::null(),
+            animations: DocumentAnimationsField::new(),
             parser_end_state: EndStateField::null(),
-            selection: SelectionMember(WrappableMember::null()),
+            selection: InterfaceCellMember::null(),
             custom_element_registry: CustomElementRegistryMember::null(),
             focused_area: NodeMember::null(),
             sequential_focus_navigation_starting_point: NodeMember::null(),
@@ -1368,6 +1386,7 @@ impl DocumentCore {
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
             parser_start_hold_cap: TimerMember::null(),
             active_refresh_timer: TimerMember::null(),
+            http_status: Cell::new(0),
             load_timing_info: Cell::default(),
             previous_document_unload_timing: Cell::default(),
             style_sheet_set_generation: Cell::new(0),
@@ -1419,14 +1438,17 @@ impl DocumentCore {
             window_is_taken_over_after_unload: Cell::new(false),
             needs_to_call_page_did_load: Cell::new(false),
             has_been_rendered: Cell::new(false),
+            video_frame_request_callback_identifier: Cell::new(0),
             had_body_element: Cell::new(false),
             style_update_flags: Cell::new(0),
             invalidated_viewport_axes: Cell::new(0),
+            page_darkness: Cell::new(PageDarkness::Unknown),
             internal_ancestor_origin_objects_list: OptionalOriginListField::default(),
             node_navigable: WeakNavigableMember::null(),
             navigable_awaiting_activation: WeakNavigableMember::null(),
             full_activity_epoch: Cell::new(0),
             latest_entry: SessionHistoryEntryField::null(),
+            shared_element_data: SharedElementDataField::default(),
         }
     }
 
@@ -1643,6 +1665,24 @@ impl DocumentCore {
         self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION != 0
     }
 
+    pub(crate) fn set_needs_media_rule_evaluation(&self, value: bool) {
+        let flags = self.style_update_flags.get() & !DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION;
+        self.style_update_flags.set(match value {
+            true => flags | DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION,
+            false => flags,
+        });
+    }
+
+    /// Has the next rendering update evaluate the media query lists and the media rules of the document.
+    pub(crate) fn set_needs_media_query_evaluation(&self) {
+        self.set_needs_media_query_list_evaluation();
+        self.set_needs_media_rule_evaluation(true);
+    }
+
+    pub(crate) fn take_needs_media_query_list_evaluation(&self) -> bool {
+        self.needs_media_query_list_evaluation.take()
+    }
+
     pub(crate) fn invalidated_viewport_axes(&self) -> &Cell<u8> {
         &self.invalidated_viewport_axes
     }
@@ -1727,12 +1767,16 @@ impl DocumentCore {
         self.element_tree_positions.release();
         // SAFETY: Nothing reads the editing state of a document that is being destroyed.
         unsafe { self.editing.release() };
+        // SAFETY: Nothing reads what a document that is being destroyed knows of animations. A finalizer of another
+        //         dead cell can still have done so, before the collection swept the document.
+        unsafe { self.animations.release() };
         self.parser_end_state.set(None);
         self.render_blocking_elements.free();
         self.elements_whose_assigned_slot_changed.free();
         self.elements_whose_assigned_slot_change_flew_past.free();
         self.potentially_named_elements.free();
         self.selector_queries.release();
+        self.shared_element_data.release(main_thread);
         // SAFETY: Nothing reads the highlights of a document that is being destroyed.
         unsafe { self.highlights.release() };
         // SAFETY: As above.
@@ -1789,7 +1833,7 @@ impl DocumentCore {
 
     /// Has the next rendering update evaluate the media query lists of the document.
     #[inline(always)]
-    pub(super) fn set_needs_media_query_list_evaluation(&self) {
+    pub(crate) fn set_needs_media_query_list_evaluation(&self) {
         self.needs_media_query_list_evaluation.set(true);
     }
 
@@ -1829,12 +1873,6 @@ impl DocumentCore {
         &self.potentially_named_elements
     }
 
-    /// The cell of the selection associated with the document, whatever its browsing context.
-    #[inline(always)]
-    pub(crate) fn selection_cell(&self) -> Option<NonNull<core::ffi::c_void>> {
-        self.selection.0.get()
-    }
-
     #[inline(always)]
     pub(super) fn subtree_insertion_scope(&self) -> &SubtreeInsertionScopeField {
         &self.subtree_insertion_scope
@@ -1850,6 +1888,12 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn editing(&self) -> &DocumentEditingField {
         &self.editing
+    }
+
+    /// The field that owns what the document knows of animations.
+    #[inline(always)]
+    pub(crate) fn animations(&self) -> &DocumentAnimationsField {
+        &self.animations
     }
 
     /// The state of the steps of "the end" that run for the document.
@@ -2245,6 +2289,11 @@ impl DocumentCore {
         self.extra_flags.get() & DOCUMENT_EXTRA_HAD_USER_EDITS != 0
     }
 
+    pub(crate) fn set_had_user_edits(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_HAD_USER_EDITS);
+    }
+
     /// Makes the document publish the areas of the image maps of its images again before its next hit test.
     #[inline(always)]
     pub(crate) fn set_image_map_areas_need_publication(&self) {
@@ -2321,6 +2370,10 @@ impl DocumentCore {
         &self.ids
     }
 
+    pub(crate) fn set_window(&self, window: EventTargetRef) {
+        self.window.0.set(Some(window));
+    }
+
     /// The document's Window, or none.
     #[inline(always)]
     pub fn window(&self) -> &WindowMember {
@@ -2349,6 +2402,19 @@ impl DocumentCore {
         self.picture_in_picture_element
             .get()
             .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
+    /// Increments the video frame request callback identifier of the document by one, and answers it.
+    /// https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
+    pub(crate) fn next_video_frame_request_callback_identifier(&self) -> u32 {
+        let identifier = self.video_frame_request_callback_identifier.get().wrapping_add(1);
+        self.video_frame_request_callback_identifier.set(identifier);
+        identifier
+    }
+
+    pub(crate) fn set_picture_in_picture_element(&self, element: Option<NodeRef>) {
+        self.picture_in_picture_element
+            .set(element.map(|element| element.pointer()));
     }
 
     /// The focused area of the document, or none where its viewport is focused.

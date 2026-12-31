@@ -21,7 +21,7 @@ use libmedia_rust::track_type::TrackType;
 use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
 use libweb_rust::dom::bindings::{
     self as dom_bindings, HAVE_NOTHING, InterfaceObjectRef, MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps,
-    MediaException, MediaFlag, MediaNumber, MediaObject, MediaProviderKind, MediaStep, MediaSteps, MediaTrackLists,
+    MediaException, MediaFlag, MediaNumber, MediaObject, MediaProviderKind, MediaSteps, MediaTrackLists,
     RemoteFetchData, TaskRetention,
 };
 use libweb_rust::dom::node::NodeCell;
@@ -29,22 +29,26 @@ use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::media_element_playback_manager;
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
+use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, interface_cell, interface_object_ref, realm_of_node_document};
-use crate::bindings::promise::{pending_steps, run_pending_steps};
+use crate::bindings::promise::{pending_steps, queue_a_global_task_on_unique_task_source, run_pending_steps};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::document_of;
 use crate::dom::event::Event;
 use crate::fetch::body::{ProcessBodyIncrementally, incrementally_read};
+use crate::fetch::fetching::{
+    BodyIntent, FetchAlgorithms, ProcessResponse, ProcessResponseSteps, UseParallelQueue, fetch,
+};
 use crate::fetch::infrastructure::http::requests::{Destination, InitiatorType, materialize};
 use crate::fetch::infrastructure::http::response_view::{CppResponseView, InfrastructureResponse};
 use crate::file_api::blob::AnyBlob;
 use crate::html::audio_track::AudioTrack;
 use crate::html::audio_track_list::AudioTrackList;
+use crate::html::autoplay::system_allows_media_playback;
 use crate::html::cors_setting_attribute::cors_setting_attribute_from_keyword;
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::create_a_potential_cors_request;
@@ -67,6 +71,7 @@ use crate::media_source_extensions::media_source::{
 };
 use crate::page::media_elements;
 use crate::page::state::PageState;
+use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 
 /// https://html.spec.whatwg.org/multipage/media.html#mediaprovider
 pub(crate) enum MediaProvider {
@@ -84,14 +89,6 @@ pub(crate) enum CanPlayTypeResult {
 }
 
 unsafe extern "C" {
-    /// Returns the fetch controller. The response is given to web_rust_html_media_element_process_response().
-    fn web_html_media_element_fetch(
-        element: *mut c_void,
-        request: *mut c_void,
-        first_byte: u64,
-        fetch_generation: u32,
-    ) -> *mut c_void;
-
     fn web_html_media_element_queue_task(
         element: *mut c_void,
         retention: TaskRetention,
@@ -104,7 +101,23 @@ unsafe extern "C" {
 pub(crate) const HOOKS: MediaElementOps = MediaElementOps {
     created: media_elements::media_element_created,
     finalized: media_elements::media_element_finalized,
-    adopted: media_elements::media_element_adopted,
+    adopted: |element, old_document| {
+        // NB: The element's relevant global follows its node document, so the old document's global stops keeping it
+        //     alive.
+        CppEventTarget::of_node(element).set_has_pending_activity(realm_of_node_document(old_document), false);
+        media_elements::media_element_adopted(element, old_document);
+    },
+    set_has_pending_activity: |element, has_pending_activity| {
+        CppEventTarget::of_node(element)
+            .set_has_pending_activity(realm_of_node_document(element), has_pending_activity);
+    },
+    system_allows_media_playback: |document, is_audible| {
+        let vm = Vm::of_this_thread();
+        system_allows_media_playback(vm, &document_of(vm, document), is_audible)
+    },
+    document_is_allowed_to_use_autoplay: |document| {
+        document_of(Vm::of_this_thread(), document).is_allowed_to_use_feature(PolicyControlledFeature::Autoplay)
+    },
     media_session_changed: |element| {
         let vm = Vm::of_this_thread();
         let page = PageState::of_document(&document_of(vm, element));
@@ -178,8 +191,9 @@ fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u
     );
 
     // 4. Set request's client to the media element's node document's relevant settings object.
-    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm_of_node_document(element.cell()));
-    request.client = Some(FetchClient::SettingsObject(settings_object));
+    let vm = Vm::of_this_thread();
+    let settings_object = settings_object_of_realm(vm, realm_of_node_document(element.cell()));
+    request.client = Some(FetchClient::SettingsObject(settings_object.clone()));
 
     // 5. Set request's initiator type to destination.
     request.initiator_type = Some(if is_audio_element {
@@ -207,12 +221,46 @@ fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u
     //    NB: We don't currently have any need to request a range with a delimited end.
 
     // 8. Fetch request, with processResponse set to the following steps given response response:
-    // NB: See web_rust_html_media_element_process_response().
-    let request = materialize(&request);
-    // SAFETY: The element and the request are live, and LibWeb returns a live fetch controller.
-    let fetch_controller =
-        unsafe { web_html_media_element_fetch(element.as_ptr(), request.as_ptr(), first_byte, fetch_generation) };
-    NonNull::new(fetch_controller).expect("LibWeb returns a fetch controller")
+    // NB: See process_media_response().
+    let process_response = ProcessMediaResponse {
+        element: WeakCppCell::new(vm, &CppCell::of_node(element.cell())),
+        first_byte,
+        fetch_generation,
+    };
+    let algorithms = FetchAlgorithms {
+        process_response: Some(ProcessResponseSteps::new(vm, process_response)),
+        ..FetchAlgorithms::new(BodyIntent::DeliverStreamToConsumerAgent)
+    };
+    let fetch_controller = fetch(
+        &settings_object,
+        &materialize(&request),
+        &algorithms,
+        UseParallelQueue::No,
+    );
+    NonNull::new(fetch_controller.as_ptr()).expect("a fetch controller is a cell")
+}
+
+/// What processes the response to a fetch of the media resource of an element, unless the element was collected.
+#[derive(Trace)]
+struct ProcessMediaResponse {
+    element: WeakCppCell,
+    #[gc(untraced)]
+    first_byte: u64,
+    #[gc(untraced)]
+    fetch_generation: u32,
+}
+
+impl ProcessResponse for ProcessMediaResponse {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView) {
+        // SAFETY: The cell is that of a live media element.
+        if let Some(element) = self
+            .element
+            .get()
+            .and_then(|cell| unsafe { DomNode::from_ptr(cell.as_ptr()) })
+        {
+            process_media_response(vm, element, response, self.first_byte, self.fetch_generation);
+        }
+    }
 }
 
 /// The updateMedia, the processEndOfMedia and the error steps with which a media element reads the body of a response.
@@ -274,20 +322,18 @@ impl ProcessBodyIncrementally for ResponseBodySteps {
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_media_element_process_response(
-    element: &NodeCell,
-    response: &LentCppCell<cpp_class::ResponseView>,
+fn process_media_response(
+    vm: &Vm,
+    element: DomNode,
+    response: &CppResponseView,
     first_byte: u64,
     fetch_generation: u32,
 ) {
-    let vm = response.vm();
-    let element = DomNode::from(element);
     let Some(fetch_data) = dom_bindings::media_remote_fetch_data(element.on_main_thread(), element.cell()) else {
         return;
     };
 
-    let response = CppResponseView::from_lent(response).describe();
+    let response = response.describe();
     let response_is_cors_cross_origin = response.is_cors_cross_origin();
 
     // FIXME: If the response is CORS cross-origin, we must use its internal response to query any of its data. See:
@@ -353,10 +399,8 @@ pub extern "C" fn web_rust_html_media_element_process_response(
     //    decoding the media data, and if all of the data is available to the user agent without network access, then,
     //    the user agent must move on to the final step below. This might never happen, e.g. when streaming an infinite
     //    resource such as web radio, or if the resource is longer than the user agent's ability to cache data.
-    // SAFETY: The element is a live cell of LibWeb's C++ code.
-    let weak_element = WeakCppCell::new(vm, &unsafe { CppCell::from_raw(element.as_ptr()) });
     let steps = ResponseBodySteps {
-        element: weak_element,
+        element: WeakCppCell::new(vm, &CppCell::of_node(element.cell())),
         first_byte,
         fetch_generation,
         response_is_cors_cross_origin,
@@ -662,6 +706,19 @@ pub(crate) fn queue_a_media_element_task<C: Trace + Clone + 'static>(
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The media element and the cell are live.
     unsafe { web_html_media_element_queue_task(element.as_ptr(), retention, cell, run_pending_steps) };
+}
+
+/// Queues a global task on the media element event task source of the element, given the global object of the settings
+/// object, that performs the steps with the captures.
+pub(crate) fn queue_a_global_task_on_the_media_element_event_task_source<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    element: &DomNode,
+    settings: &CppEnvironmentSettingsObject,
+    captures: C,
+    steps: fn(&Vm, C),
+) {
+    let task_source = dom_bindings::media_element_event_task_source(world::on_main_thread(vm), element.cell());
+    queue_a_global_task_on_unique_task_source(vm, settings, task_source, captures, steps);
 }
 
 /// Queues a media element task given the element to fire an event with the name at the target.
@@ -1168,7 +1225,7 @@ pub(crate) fn play_with_promise(vm: &Vm, this: &NodeCell, promise: StoredPromise
 
     // 1. If the media element is not allowed to play, then return a promise rejected with a "NotAllowedError"
     //    DOMException.
-    if !dom_bindings::media_step(on_main_thread, this, MediaStep::IsAllowedToPlay) {
+    if !dom_bindings::media_is_allowed_to_play(on_main_thread, this) {
         promise.reject_with_exception(
             vm,
             Exception::dom(

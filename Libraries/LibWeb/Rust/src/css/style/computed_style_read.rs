@@ -49,6 +49,7 @@ use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::svg_graphics_element::owner_svg_element;
 use crate::dom::view_transition_tree::view_transition_tree_element_of_kind;
 use crate::fast_hash::FastSet;
 use crate::layout::node_data::NodeSlotId;
@@ -56,7 +57,7 @@ use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use ak::{Utf16FlyString, Utf16String};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 unsafe extern "C" {
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
@@ -114,6 +115,13 @@ pub(crate) fn computed_style_value(record: &Record, property: u16) -> Option<Sty
         .map(|value| value.clone().into_arc())
 }
 
+/// The computed value of the longhand `property` in the style of `record`, as [`computed_style_value`] has it but with
+/// no animations applied.
+pub(crate) fn computed_style_value_without_animations(record: &Record, property: u16) -> Option<StyleValueArc> {
+    let base = record.sample_of_animations().map_or(record, |sample| &sample.base);
+    computed_style_value(base, property)
+}
+
 fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
     // SAFETY: A handle that is not null points at the counted value its group keeps.
     handle.data().map(|value| unsafe {
@@ -128,13 +136,11 @@ fn is_keyword(value: &StyleValueData, expected: u16) -> bool {
 
 /// The computed style value `value` of an element with the effective zoom `zoom`, with its lengths unscaled.
 /// https://drafts.csswg.org/css-viewport/#zoom-om
-fn unscaled_by_zoom(property: u16, value: StyleValueArc, zoom: f32) -> RetainedStyleValueData {
-    if zoom != 1.0 && property != property_id::ZOOM {
-        let unscaled = crate::css::absolutize::rust_style_value_unscaled_by_zoom(&value, f64::from(zoom));
-        if !unscaled.is_null() {
-            // SAFETY: The call hands over one strong reference.
-            return RetainedStyleValueData::from_arc(unsafe { StyleValueArc::from_raw(unscaled) });
-        }
+pub(crate) fn unscaled_by_zoom(property: u16, value: StyleValueArc, zoom: f32) -> RetainedStyleValueData {
+    if property != property_id::ZOOM
+        && let Some(unscaled) = crate::css::absolutize::unscaled_by_zoom(&value, f64::from(zoom))
+    {
+        return unscaled;
     }
     RetainedStyleValueData::from_arc(value)
 }
@@ -419,6 +425,12 @@ impl AbstractElement {
         if !self.element.class_id().is_a(NodeClassId::SVGElement) {
             return true;
         }
+        // INTEROP: Like in other engines, they do not size an ‘svg’ that is nested in another one, which its attributes do.
+        //          https://github.com/w3c/svgwg/pull/1059
+        // FIXME: Those attributes should not be presentation attributes of a nested ‘svg’ either.
+        if self.element.class_id() == NodeClassId::SVGSVGElement && owner_svg_element(self.element).is_some() {
+            return false;
+        }
         matches!(
             as_element(main_thread, self.element).local_name().raw_identity(),
             ak::fly_string_raw!("rect")
@@ -633,6 +645,14 @@ fn standard_property_count() -> usize {
     usize::from(LAST_LONGHAND_PROPERTY_ID - FIRST_LONGHAND_PROPERTY_ID) + 1
 }
 
+/// The longhands in the order of the declarations of a computed style, which is lexicographical.
+// INTEROP: Other engines list the properties with a vendor prefix after the others.
+static LONGHANDS_IN_ORDER: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let mut longhands: Vec<u16> = (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).collect();
+    longhands.sort_by_key(|&property| (property_name(property).starts_with('-'), property_name(property)));
+    longhands
+});
+
 /// The names of the custom properties of a computed style, in order, and what they are the names for.
 struct ComputedCustomPropertyNames {
     names: Vec<Utf16String>,
@@ -735,8 +755,7 @@ impl ComputedStyleDeclarations {
             return Utf16String::default();
         }
         let Some(custom_property_index) = index.checked_sub(standard_property_count()) else {
-            let property = FIRST_LONGHAND_PROPERTY_ID + u16::try_from(index).expect("the index is that of a longhand");
-            return Utf16String::from_utf8(property_name(property));
+            return Utf16String::from_utf8(property_name(LONGHANDS_IN_ORDER[index]));
         };
         self.with_custom_property_names(&mut main_thread, owner, |names| {
             names.get(custom_property_index).cloned().unwrap_or_default()
