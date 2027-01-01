@@ -7,7 +7,7 @@
 //! The text cursor of a document: where it is, where it paints, and scrolling it into view.
 
 use super::box_description::async_scroll_node_stable_id;
-use super::cssom_view::{document_and_host, forced_read, layout_node, viewport_mapping_of};
+use super::cssom_view::{forced_read, layout_node, viewport_mapping_of};
 use super::document::{UpdateLayoutReason, update_layout};
 use super::editability::is_editable_or_editing_host;
 use super::entry_node::EntryNode;
@@ -18,11 +18,13 @@ use super::scroll_hooks;
 use super::weak_node::WeakNode;
 use crate::css::css_enums::visibility;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
+use crate::css::style::sheet_input::host_if_made;
 use crate::editing::algorithms::{child_at_index, is_text};
 use crate::editing::exec_command::is_mutable;
 use crate::editing::writing_suggestions::dismiss_suggestion;
 use crate::html::focus::focused_area;
 use crate::html::key_input::is_text_entry_control;
+use crate::html::keyboard_scroll::invalidate_keyboard_scroll_state;
 use crate::html::text_control::{self, TEXT_AFFINITY_DOWNSTREAM};
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::script_entries::{Caret, CaretPositionInLayout, caret_in_layout};
@@ -34,6 +36,7 @@ use crate::painting::viewport_mapping::ResolvedViewportMapping;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::selection::core::get_selection;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// A boundary point, and which visual line a cursor there is on where the line wraps at it.
 #[derive(Clone, Copy)]
@@ -120,7 +123,7 @@ fn caret_paint(main_thread: &MainThread<'_>, document: NodeRef) -> Option<FfiCar
         return None;
     }
 
-    let host = document_and_host(main_thread, document)?;
+    let host = host_if_made(document)?;
     let caret = caret_at(main_thread, host, position, &ResolvedViewportMapping::unmapped())?;
     let color = host.read_rows(forced_read(), false, |rows| {
         let style = rows.node_style_if_live(caret.style_source)?;
@@ -160,13 +163,13 @@ pub extern "C" fn rust_dom_document_caret_paint(document: EntryNode<'_>, _: &Beg
 /// isn't ready.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_caret_rect(document: EntryNode<'_>, out: &mut FfiCssPixelRect) -> bool {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     let Some(position) = cursor_position(&main_thread, document) else {
         return false;
     };
     update_layout(&mut main_thread, document, UpdateLayoutReason::InputCaretRect);
 
-    let caret = document_and_host(&main_thread, document).and_then(|host| {
+    let caret = host_if_made(document).and_then(|host| {
         let viewport_mapping = viewport_mapping_of(&main_thread, host, document);
         caret_at(&main_thread, host, position, &viewport_mapping)
     });
@@ -211,7 +214,8 @@ pub extern "C" fn rust_dom_document_window_focus_changed(
     has_focus: bool,
     is_active_document_of_local_root: bool,
 ) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
+    invalidate_keyboard_scroll_state(document);
     if has_focus && is_active_document_of_local_root {
         document.document_core().reset_cursor_blink_cycle();
     }
@@ -225,7 +229,7 @@ pub extern "C" fn rust_dom_document_window_focus_changed(
 /// Brings layout up to date, and scrolls the nearest box that scrolls the text of `text` so that the caret at `offset`
 /// is in view.
 pub(crate) fn scroll_text_offset_into_view(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     text: NodeRef,
     offset: u32,
     downstream: bool,
@@ -233,7 +237,7 @@ pub(crate) fn scroll_text_offset_into_view(
 ) {
     let document = text.document();
     update_layout(main_thread, document, UpdateLayoutReason::ScrollCursorIntoView);
-    let Some(host) = document_and_host(main_thread, document) else {
+    let Some(host) = host_if_made(document) else {
         return;
     };
     let Some(row) = layout_node(main_thread, host, text) else {
@@ -253,12 +257,12 @@ pub(crate) fn scroll_text_offset_into_view(
     };
     let read = forced_read();
     if let Some(container) = async_scroll_node_stable_id(main_thread, document, host, read, container) {
-        (scroll_hooks::hooks().jump_to_scroll_offset)(document.cell(), container, scroll_offset);
+        (scroll_hooks::hooks().jump_to_scroll_offset.get(main_thread))(document.cell(), container, scroll_offset);
     }
 }
 
 /// Scrolls the focus of the selection of `document` into view, where it is in text.
-pub(crate) fn scroll_selection_focus_into_view(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn scroll_selection_focus_into_view(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let Some(selection) = get_selection(document) else {
         return;
     };

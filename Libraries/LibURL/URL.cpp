@@ -326,7 +326,9 @@ Optional<u16> default_port_for_scheme(StringView scheme)
 Optional<URL> create_with_file_scheme(ByteString const& path, ByteString const& fragment, ByteString const& hostname)
 {
     LexicalPath lexical_path(path);
-    if (!lexical_path.is_absolute())
+    // FIXME: Give the URL of a file on a network share the server as its host. Until then, no text may turn into such a
+    //        URL, since loading it contacts the server.
+    if (!lexical_path.is_absolute() || lexical_path.string().starts_with("\\\\"sv))
         return {};
 
     StringBuilder url_builder;
@@ -430,11 +432,6 @@ void set_file_scheme_urls_have_tuple_origins()
 {
     VERIFY(!s_file_scheme_urls_have_tuple_origins);
     s_file_scheme_urls_have_tuple_origins = true;
-}
-
-bool file_scheme_urls_have_tuple_origins()
-{
-    return s_file_scheme_urls_have_tuple_origins;
 }
 
 extern "C" bool url_rust_file_scheme_urls_have_tuple_origins();

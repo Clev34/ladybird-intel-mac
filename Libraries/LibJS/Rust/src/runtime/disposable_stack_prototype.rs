@@ -4,14 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::disposable_resource_stack::DisposableResourceStack;
 use crate::runtime::disposable_stack::{DisposableStack, DisposableState};
@@ -19,12 +16,12 @@ use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, raw_native};
+use crate::runtime::native_function::{NativeClosure, NativeFunction, raw_native};
 use crate::runtime::object::define_prototype;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{alias, getter, intrinsic, method, static_property_table, string};
+use libgc_api::Trace;
 
 define_prototype!(DisposableStackPrototype);
 
@@ -36,36 +33,25 @@ fn current_realm(vm: &Vm) -> Gc<Realm> {
 }
 
 impl DisposableStackPrototype {
-    fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &NAMES;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let define = |property_key: &PropertyKey, function, length| {
-            object.define_native_function(vm, realm, property_key, function, length, attr, None);
-        };
-        define(&names.adopt, raw_native!(DisposableStackPrototype::adopt), 2);
-        define(&names.defer, raw_native!(DisposableStackPrototype::defer), 1);
-        define(&names.dispose, raw_native!(DisposableStackPrototype::dispose), 0);
-        object.define_native_accessor(
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
             vm,
-            realm,
-            &names.disposed,
-            raw_native!(DisposableStackPrototype::disposed_getter),
-            None,
-            attr,
+            static_property_table!([
+                method("adopt", raw_native!(DisposableStackPrototype::adopt), 2),
+                method("defer", raw_native!(DisposableStackPrototype::defer), 1),
+                method("dispose", raw_native!(DisposableStackPrototype::dispose), 0),
+                getter("disposed", raw_native!(DisposableStackPrototype::disposed_getter)),
+                method("move", raw_native!(DisposableStackPrototype::move_), 0),
+                method("use", raw_native!(DisposableStackPrototype::use_), 1),
+                intrinsic("constructor", |vm, realm| {
+                    Value::from_object(realm.intrinsics().disposable_stack_constructor(vm))
+                }),
+                // 12.3.3.7 DisposableStack.prototype [ @@dispose ] (), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype-@@dispose
+                alias("@@dispose", "dispose"),
+                // 12.3.3.8 DisposableStack.prototype [ @@toStringTag ], https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype-@@toStringTag
+                string("@@toStringTag", "DisposableStack"),
+            ]),
         );
-        define(&names.move_, raw_native!(DisposableStackPrototype::move_), 0);
-        define(&names.use_, raw_native!(DisposableStackPrototype::use_), 1);
-
-        // 12.3.3.7 DisposableStack.prototype [ @@dispose ] (), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype-@@dispose
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().dispose),
-            object.get_without_side_effects(vm, &names.dispose),
-            attr,
-        );
-
-        // 12.3.3.8 DisposableStack.prototype [ @@toStringTag ], https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype-@@toStringTag
-        object.define_to_string_tag(vm, "DisposableStack");
     }
 
     // 27.3.3.1 DisposableStack.prototype.adopt ( value, onDispose ), https://tc39.es/ecma262/#sec-disposablestack.prototype.adopt
@@ -92,21 +78,14 @@ impl DisposableStackPrototype {
         }
 
         // 5. Let closure be a new Abstract Closure with no parameters that captures value and onDispose and performs the following steps when called:
-        let closure = |vm: &Vm, &(value, on_dispose): &(Value, Gc<FunctionObject>)| {
-            // a. Return ? Call(onDispose, undefined, « value »).
-            call_function_object(vm, on_dispose, Value::UNDEFINED, &[value])
-        };
-
         // 6. Let func be CreateBuiltinFunction(closure, 0, "", « »).
-        let func = NativeFunction::create(
+        let func = NativeFunction::create_anonymous_closure(
             vm,
-            (value, on_dispose.as_function()),
-            closure,
+            DisposeAdopted {
+                value,
+                on_dispose: on_dispose.as_function(),
+            },
             0,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
         );
 
         // 7. Perform ! AddDisposableResource(disposableStack.[[DisposableResourceStack]], undefined, sync-dispose, func).
@@ -266,5 +245,20 @@ impl DisposableStackPrototype {
 
         // 5. Return value.
         Ok(value)
+    }
+}
+
+/// DisposableStack.prototype.adopt: closure
+#[derive(Trace)]
+struct DisposeAdopted {
+    value: Value,
+    on_dispose: Gc<FunctionObject>,
+}
+
+impl NativeClosure for DisposeAdopted {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { value, on_dispose } = *self;
+        // a. Return ? Call(onDispose, undefined, « value »).
+        call_function_object(vm, on_dispose, Value::UNDEFINED, &[value])
     }
 }

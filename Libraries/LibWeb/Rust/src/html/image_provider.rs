@@ -21,7 +21,7 @@ use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::CssPixels;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::replaced_content::record_replaced_content_input;
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::{host_if_made, host_of};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -42,6 +42,7 @@ use crate::painting::host::FfiNaturalSize;
 use crate::painting::image_content::ImageContent;
 use crate::painting::paint_changes::queue_shown_image_paint_facts;
 use crate::render_state::{BegunRead, DocumentHost};
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 use crate::svg::svg_svg_element::active_view_box;
 use crate::svg::{svg_fe_image_element, svg_image_element};
@@ -213,17 +214,20 @@ pub(crate) fn shared_resource_request_for_url(
 /// Fetches the image of `request` for `element`, which keeps it alive, unless something has already. Once the fetch
 /// ends, or right away if it has, image_fetch_ended() tells the element with `fetch_id`.
 pub(crate) fn fetch_image(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     request: SharedResourceRequestRef,
     fetch_id: u64,
 ) {
-    (image_hooks::hooks(main_thread).shared_resource_requests.fetch_image)(element.cell(), request, fetch_id);
+    (image_hooks::hooks(main_thread)
+        .shared_resource_requests
+        .fetch_image
+        .get(main_thread))(element.cell(), request, fetch_id);
 }
 
 /// Runs the steps of `element` for the end of the fetch `fetch_id` of an image, see fetch_image().
 pub fn image_fetch_ended(cx: impl OnMainThread, element: &NodeCell, fetch_id: u64, fetch_end: ImageElementFetchEnd) {
-    let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = bindings::may_run_script_and_node(cx, element);
     let main_thread = &mut main_thread;
     match element.class_id() {
         NodeClassId::HTMLInputElement => image_button::image_fetch_ended(main_thread, element, fetch_end),
@@ -347,6 +351,14 @@ impl DecodedImageDataRef {
             .map(libgfx_rust::Color)
     }
 
+    /// The root element of the document of an SVG image.
+    pub(crate) fn svg_root(self, main_thread: &MainThread<'_>) -> Option<NodeRef> {
+        let facts = self.facts();
+        // SAFETY: The content of an SVG image is its root element, which the image data keeps alive.
+        (facts.kind == DecodedImageKind::Vector)
+            .then(|| unsafe { NodeRef::from_cell(&*facts.content.cast::<NodeCell>(), main_thread) })
+    }
+
     /// What a box paints of the image data.
     pub(crate) fn content(self) -> ImageContent {
         let facts = self.facts();
@@ -356,9 +368,7 @@ impl DecodedImageDataRef {
                 let main_thread = unsafe { main_thread() };
                 // SAFETY: The content of an SVG image is its root element, which the image data keeps alive.
                 let root = unsafe { NodeRef::from_cell(&*facts.content.cast::<NodeCell>(), &main_thread) };
-                let image = crate::css::style::scope_sheets::layout_node_arena_host(root.document(), true)
-                    .expect("an SVG image's document has a layout node arena once asked for")
-                    .shown_vector_image();
+                let image = host_of(root.document()).shown_vector_image();
                 return ImageContent::of_vector_image(image, active_view_box(&main_thread, root));
             }
             DecodedImageKind::Bitmap => {
@@ -426,10 +436,7 @@ pub(crate) fn push_shown_image_paint_facts(main_thread: &mut MainThread<'_>, ele
     if !element.cpp_flags().has_layout_box() {
         return;
     }
-    if let (Some(node), Some(host)) = (
-        element.style_node_id(),
-        layout_node_arena_host(element.document(), false),
-    ) {
+    if let (Some(node), Some(host)) = (element.style_node_id(), host_if_made(element.document())) {
         queue_shown_image_paint_facts(host, node, element);
     }
     request_document_repaint(main_thread, element.document(), DisplayListInvalidation::PaintCommands);

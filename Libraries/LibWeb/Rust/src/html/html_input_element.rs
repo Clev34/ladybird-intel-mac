@@ -31,9 +31,10 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::html::data_list_suggestions::close_data_list_suggestions;
 use crate::html::date_time_fields;
-use crate::html::focus::{FocusTrigger, last_focus_trigger};
+use crate::html::focus::{FocusChange, FocusTrigger, last_focus_trigger};
 use crate::html::input_interaction::commit_changes_that_lost_focus;
 use crate::html::input_shadow_tree::ensure_text_node;
+use crate::html::input_shadow_tree::update_text_overflow;
 use crate::html::input_state;
 use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
 use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
@@ -52,6 +53,8 @@ use crate::html::text_control::text_node;
 use crate::html::text_control_editing::web_authentication_field_received_focus;
 use crate::selection::core::remove_all_ranges_of;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 
 #[derive(Trace)]
 #[repr(C)]
@@ -110,7 +113,7 @@ pub(crate) fn creation_steps(_main_thread: &mut MainThread<'_>, input: NodeRef) 
 }
 
 /// The insertion steps of input elements.
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, input: NodeRef) {
+pub(crate) fn insertion_steps(main_thread: &mut MayRunScript<'_>, input: NodeRef) {
     // NB: The user-agent shadow tree is rendering state. It is created when a style update installs a style that gives
     //     the connected control a box, see html/input_shadow_tree.rs. Creating it in the insertion steps would also
     //     materialize controls in detached and short-lived trees, and in display:none ones.
@@ -130,7 +133,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, input: NodeRef) 
 
 /// The removing steps of input elements.
 pub(crate) fn removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     input: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     _old_ancestor: NodeRef,
@@ -138,28 +141,27 @@ pub(crate) fn removing_steps(
 ) {
     close_data_list_suggestions(input);
     close_picker_of_removed_input(input);
-    update_radio_button_group_registration_if_needed(main_thread, input);
+    update_radio_button_group_registration_if_needed(tree, input);
 }
 
 /// The moving steps of input elements.
 pub(crate) fn moving_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     input: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     _old_ancestor: NodeRef,
 ) {
-    update_radio_button_group_registration_if_needed(main_thread, input);
+    update_radio_button_group_registration_if_needed(tree, input);
 }
 
-pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, input: NodeRef, has_focus: bool) {
-    if has_focus {
-        did_receive_focus(main_thread, input);
-    } else {
-        did_lose_focus(main_thread, input);
+pub(crate) fn focus_change_steps(main_thread: &mut MayRunScript<'_>, input: NodeRef, change: FocusChange) {
+    match change {
+        FocusChange::Received => did_receive_focus(main_thread, input),
+        FocusChange::Lost => did_lose_focus(main_thread, input),
     }
 }
 
-fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
+fn did_receive_focus(main_thread: &mut MayRunScript<'_>, input: NodeRef) {
     let document = input.document();
     let given_by_pointer = last_focus_trigger(document) == FocusTrigger::Click;
     let given_by_keyboard = last_focus_trigger(document) == FocusTrigger::Key;
@@ -169,6 +171,8 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
     if facts & INPUT_FACT_HAS_DATE_PICKER != 0 {
         date_time_fields::focus_changed(main_thread, input, true, given_by_pointer);
     }
+
+    update_text_overflow(main_thread, input, true);
 
     // NB: The caret of a focused input is painted in its text node, which an input with no value has not made yet.
     if ensure_text_node(main_thread, input).is_none() {
@@ -192,12 +196,13 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
     }
 }
 
-fn did_lose_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
+fn did_lose_focus(main_thread: &mut MayRunScript<'_>, input: NodeRef) {
     close_data_list_suggestions(input);
     reveal_cursor_in_control_if_pending(main_thread, input);
     if facts(type_state(input)) & INPUT_FACT_HAS_DATE_PICKER != 0 {
         date_time_fields::focus_changed(main_thread, input, false, false);
     }
+    update_text_overflow(main_thread, input, false);
     repaint_text(main_thread, input);
     commit_changes_that_lost_focus(main_thread, input);
 }

@@ -6,13 +6,12 @@
 
 use super::*;
 
-use crate::css::computed_value_views::StyleRecordGroups;
 use crate::css::css_enums::{content_visibility, white_space_collapse};
+use crate::css::selector::PseudoElementType;
 use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
-    ElementBoxKind, FfiDemandedPseudoElement, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact,
-    element_construction_fact,
+    ElementBoxKind, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact, element_construction_fact,
 };
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
@@ -669,8 +668,7 @@ pub(super) fn list_box_of_entry(arena: &LayoutNodeArena, entry: NodeSlotId) -> N
 /// Detaches what is left of the boxes of the node `node` names as the node leaves the document, while its identity
 /// still names them. Its box is read until the parent's rebuild frees it, so its style record is pinned and its
 /// committed box cleared now. Its box's top layer placement is a viewport child rather than part of the parent's box
-/// subtree, so the parent's rebuild never reaches it, and it is detached and freed here. The rows are found by
-/// identity, so this makes no shell.
+/// subtree, so the parent's rebuild never reaches it, and it is detached and freed here.
 pub(crate) fn detach_remaining_rows_for_removal(
     host_calls: HostCalls<'_>,
     arena: &mut LayoutNodeArena,
@@ -717,7 +715,7 @@ pub(crate) fn detach_remaining_rows_for_removal(
         return;
     }
     arena.note_boxes_removed_ahead_of_layout();
-    arena.pin_style_record_for_detachment(row);
+    arena.keep_style_of_detached_row(row);
     arena.clear_committed_box(row);
     let top_layer_placement = topmost_layout_node_of_top_layer_placement(arena, row);
     if !top_layer_placement.is_invalid() {
@@ -1047,7 +1045,7 @@ fn stamp_nested_list_marker_row(
             .or_else(|| {
                 let demand = RecordDemand::PseudoElement(
                     PseudoElementRecordDemand::ReadOnly,
-                    FfiDemandedPseudoElement::Marker,
+                    PseudoElementType::Marker,
                     StyleAtomID::NONE,
                 );
                 let record = answer_record_demand(engine, generator, demand).record.style_record;
@@ -1139,6 +1137,7 @@ pub struct CodePointCategoryFacts {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     pub(crate) safe fn unicode_layout_general_category(code_point: u32) -> u8;
 }
 
@@ -1200,7 +1199,7 @@ struct TreeBuilderHost<'a> {
     work: &'a OwedHostWork,
 }
 
-/// Whether a row of this kind is a `Layout::NodeWithStyle`. A text row is not: it follows its
+/// Whether a row of this kind has a style of its own. A text row has none: it follows its
 /// parent's style rather than holding a record of its own, so a reader that wants the row's own
 /// box values must skip it.
 pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
@@ -1209,9 +1208,7 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
 
 /// What the style that layout derived for a box, if any, was derived for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum DerivedBoxStyle {
+pub(crate) enum DerivedBoxStyle {
     None,
     OfElement,
     OfReplacedElement,
@@ -1222,18 +1219,14 @@ pub enum DerivedBoxStyle {
 /// published. A box can't show a display that generates no box. And a box whose kind its display decided can't show a
 /// display that asks for another kind of box. The layout tree update that the display change marks replaces or removes
 /// such a box, and until then it keeps the style it was built for.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_box_can_show_style(
+pub(crate) fn box_can_show_style(
     kind: NodeKind,
     derived_style: DerivedBoxStyle,
-    shown: Option<&StyleRecordGroups>,
-    style: Option<&StyleRecordGroups>,
+    shown: ComputedValuesView<'_>,
+    style: ComputedValuesView<'_>,
 ) -> bool {
-    let (Some(shown), Some(style)) = (shown, style) else {
-        return true;
-    };
-    let shown = ComputedValuesView::of_record_groups(shown).display();
-    let mut display = ComputedValuesView::of_record_groups(style).display();
+    let shown = shown.display();
+    let mut display = style.display();
     let generates_box = match kind {
         NodeKind::SVGMarkerBox => true,
         _ if display.is_contents() => shown.is_contents() || derived_style == DerivedBoxStyle::OfPseudoElement,
@@ -2268,7 +2261,7 @@ mod tests {
         arena.bind_row(before_box);
         arena.set_node_flag(parent, NodeFlag::ChildrenAreInline, true);
 
-        let main_thread = MainThread::for_test();
+        let mut main_thread = MainThread::for_test();
         let work = crate::layout::tree_mutation::OwedHostWork::default();
         arena.queue_box_presence();
         let mut host = super::TreeBuilderHost {
@@ -2276,7 +2269,7 @@ mod tests {
             work: &work,
         };
         assert!(!host.clear_stale_layout_node(element, None));
-        work.resolve(&mut arena).pay(&main_thread);
+        work.resolve(&mut arena).pay(&mut main_thread);
 
         assert!(!arena.slot_is_live(element_box));
         assert!(!arena.slot_is_live(before_box));
@@ -2284,9 +2277,7 @@ mod tests {
         assert!(arena.bound_pseudo_element_row(element, 1).is_invalid());
         assert!(arena.data(parent).first_child.get().is_invalid());
         assert!(arena.data(parent).flags.get() & NodeFlag::ChildrenAreInline as u32 == 0);
-        arena
-            .free_subtree(parent)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(parent).tell_host(&main_thread);
     }
 
     fn code_point_facts(code_point: u32) -> CodePointCategoryFacts {
@@ -2358,7 +2349,7 @@ mod tests {
             }
             arena
                 .free_subtree(block)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
     }
 

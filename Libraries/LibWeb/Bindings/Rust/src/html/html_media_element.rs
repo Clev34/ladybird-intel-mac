@@ -10,9 +10,10 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 use std::rc::Rc;
 
-use ak::Utf16String;
+use ak::{Generation, Utf16String};
 use libhttp_rust::header_list::{ExtractedHeaderListValues, ExtractedLength, HeaderListView};
 use libjs_rust::api::{Date, Object, Trace, Value, Vm};
 use libmedia_rust::media_support::MediaSupport;
@@ -132,37 +133,43 @@ pub(crate) const HOOKS: MediaElementOps = MediaElementOps {
     media_source_ready_state_is_closed,
     media_source_set_has_ever_been_attached,
     media_source_set_assigned_to_media_element,
-    media_source_set_ready_state_to_open_and_fire_sourceopen_event,
+    media_source_set_ready_state_to_open_and_fire_sourceopen_event: ScriptHook::new(
+        media_source_set_ready_state_to_open_and_fire_sourceopen_event,
+    ),
     media_source_detach_from_media_element,
     create_media_stream_playback,
     audio_track_added: |element, track| on_audio_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
     video_track_added: |element, track| on_video_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
-    set_video_dimensions_from_selected_video_track,
-    enable_an_audio_track_if_none_is_enabled,
-    select_a_video_track_if_none_is_selected,
+    set_video_dimensions_from_selected_video_track: ScriptHook::new(set_video_dimensions_from_selected_video_track),
+    enable_an_audio_track_if_none_is_enabled: ScriptHook::new(enable_an_audio_track_if_none_is_enabled),
+    select_a_video_track_if_none_is_selected: ScriptHook::new(select_a_video_track_if_none_is_selected),
     has_audio_track: |element| !audio_track_list(&DomNode::from(element)).is_empty(),
     has_video_track,
     has_enabled_audio_track: |element| audio_track_list(&DomNode::from(element)).has_enabled_track(),
     has_selected_video_track: |element| video_track_list(&DomNode::from(element)).selected_index_value() >= 0,
-    remove_all_audio_and_video_tracks,
-    time_marches_on: |element, reason| text_track_list(element).time_marches_on(Vm::of_this_thread(), reason),
+    remove_all_audio_and_video_tracks: ScriptHook::new(remove_all_audio_and_video_tracks),
+    time_marches_on: ScriptHook::new(|element, reason| {
+        text_track_list(element).time_marches_on(Vm::of_this_thread(), reason);
+    }),
     set_blocked_on_parser: |element| text_track_list(element).set_blocked_on_parser(),
-    popped_off_parser_stack: |element| text_track_list(element).popped_off_parser_stack(Vm::of_this_thread()),
-    fire_change_at_text_tracks: |element| {
+    popped_off_parser_stack: ScriptHook::new(|element| {
+        text_track_list(element).popped_off_parser_stack(Vm::of_this_thread());
+    }),
+    fire_change_at_text_tracks: ScriptHook::new(|element| {
         let event = Event::create("change", false, false, false);
         text_track_list(element).event_target().dispatch_event(event);
-    },
+    }),
     create_media_error,
     media_error_message,
     unset_active_flag_of_cues: |element| text_track_list(element).unset_active_flag_of_cues(),
     text_track_tasks_removed: |element| {
         TextTrackList::media_element_tasks_removed(Vm::of_this_thread(), text_track_list(element));
     },
-    invoke_video_frame_request_callbacks,
+    invoke_video_frame_request_callbacks: ScriptHook::new(invoke_video_frame_request_callbacks),
 };
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void> {
+fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: Generation) -> NonNull<c_void> {
     let element = DomNode::from(element);
     let fetch_data = dom_bindings::media_remote_fetch_data(element.on_main_thread(), element.cell())
         .expect("the element fetches its media resource");
@@ -247,7 +254,7 @@ struct ProcessMediaResponse {
     #[gc(untraced)]
     first_byte: u64,
     #[gc(untraced)]
-    fetch_generation: u32,
+    fetch_generation: Generation,
 }
 
 impl ProcessResponse for ProcessMediaResponse {
@@ -270,7 +277,7 @@ struct ResponseBodySteps {
     #[gc(untraced)]
     first_byte: u64,
     #[gc(untraced)]
-    fetch_generation: u32,
+    fetch_generation: Generation,
     #[gc(untraced)]
     response_is_cors_cross_origin: bool,
     #[gc(untraced)]
@@ -327,7 +334,7 @@ fn process_media_response(
     element: DomNode,
     response: &CppResponseView,
     first_byte: u64,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     let Some(fetch_data) = dom_bindings::media_remote_fetch_data(element.on_main_thread(), element.cell()) else {
         return;
@@ -1194,12 +1201,12 @@ pub(crate) fn set_playback_rate(this: &DomNode, _: &BrandedCallContext<'_>, valu
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-played
-pub(crate) fn played(_: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TimeRanges>> {
+pub(crate) fn played(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TimeRanges>> {
     // The played attribute must return a new static normalized TimeRanges object that represents the ranges of points
     // on the media timeline of the media resource reached through the usual monotonic increase of the current playback
     // position during normal playback, if any, at the time the attribute is evaluated.
-    // FIXME: Actually add the correct ranges
-    Ok(create_time_ranges(cx.vm(), []))
+    let ranges = dom_bindings::media_played_ranges(this.on_main_thread(), this.cell());
+    Ok(create_time_ranges(cx.vm(), ranges))
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable

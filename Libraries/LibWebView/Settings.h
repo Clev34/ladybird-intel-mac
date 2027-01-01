@@ -99,7 +99,6 @@ enum class TabProcesses : u8 {
     PerTab,
     PerOrigin,
     PerSite,
-    PerTabWithoutSiteIsolation,
 };
 
 enum class VerticalTabsPosition : u8 {
@@ -175,6 +174,7 @@ enum class ConfigVariableID : u8 {
     ShowFeedbackButton,
     UseClientSideWindowDecorations,
     VerticalTabsHoverExpandDelay,
+    VerticalTabsHoverCollapseDelay,
     VerticalTabsHoverExpandAnimationDuration,
     MaximumDiskCacheSize,
     MaximumConnectionsPerDownload,

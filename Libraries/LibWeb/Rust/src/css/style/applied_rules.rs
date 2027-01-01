@@ -16,21 +16,27 @@ use super::engine_calls::with_engine;
 use super::pipeline::matched_rules::RuleSource;
 use super::scope_sheets::{FfiScopeSheets, for_each_sheet};
 use super::sheet_input::{host_of, sheet_source};
+use super::style_update::has_pending_transaction;
+use super::transaction::flush;
 use crate::css::cascaded_properties::CascadeOrigin;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::{DeclarationBlock, DeclarationBlockHeader};
 use crate::css::media_list::MediaList;
-use crate::css::parser::syntax_parser::{Nested, RuleContext, parse_shared_block};
+use crate::css::parser::syntax_parser::{
+    Nested, RuleContext, parse_shared_block, preparsed_user_agent_style_sheet_source_text,
+};
 use crate::css::parser::value_parser::{ParseContext, RandomFunctionIndex};
 use crate::css::property_metadata::{property_id, property_id_from_name, property_is_inherited, property_name};
 use crate::css::rule::{NativeRule, NativeRuleList, NativeRuleType};
 use crate::css::selector_serialization::serialize_selector_ref;
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+use crate::css::static_data::UserAgentStyleSheetKind;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::css::style_value::StyleValueData;
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::bindings::{OnMainThreadByContract, node};
 use crate::dom::cssom_view::forced_read;
+use crate::dom::document::begin_layout_read;
 use crate::dom::element::{as_element, inline_style_declarations};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -42,6 +48,7 @@ use crate::dom::selector_query::matches_selector;
 use crate::html::presentational_hints::attribute;
 use crate::html::style_element::{associated_sheet, is_style_element_class};
 use crate::render_state::DocumentHost;
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 
 /// Where a style sheet comes from.
@@ -135,6 +142,29 @@ pub unsafe extern "C" fn rust_css_style_sheet_source(
         });
     }
     source.map_or(0, Utf16String::into_raw)
+}
+
+/// The text of the user agent style sheet that DevTools names by the raw string `url`. Returns a raw string which the
+/// caller takes over, or 0 if there is no such sheet.
+///
+/// # Safety
+///
+/// `url` must be a raw string that the caller gives up.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_css_user_agent_style_sheet_source(url: usize) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let url = unsafe { Utf16String::from_raw_owned(url) };
+    [
+        ("CSS/Default.css", UserAgentStyleSheetKind::Default),
+        ("CSS/QuirksMode.css", UserAgentStyleSheetKind::QuirksMode),
+        ("MathML/Default.css", UserAgentStyleSheetKind::MathML),
+        ("SVG/Default.css", UserAgentStyleSheetKind::SVG),
+    ]
+    .into_iter()
+    .find(|(name, _)| url == Utf16String::from_utf8(name))
+    .map_or(0, |(_, kind)| {
+        preparsed_user_agent_style_sheet_source_text(kind).into_raw()
+    })
 }
 
 /// What DevTools names a style sheet of a document by, as CSS::StyleSheetIdentifier keeps it.
@@ -476,7 +506,7 @@ impl RuleCollector {
     /// and a panel can afford to match each selector again.
     fn append_style_rule(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         element: NodeRef,
         source: &RuleSource,
         inherited_node_id: Option<i64>,
@@ -528,7 +558,7 @@ impl RuleCollector {
 
     fn append_rules_for_element(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         element: NodeRef,
         inline_declarations: Option<&DeclarationBlock>,
         inherited_node_id: Option<i64>,
@@ -577,7 +607,13 @@ pub fn applied_rules(
     pseudo_element: Option<u8>,
     options: AppliedRulesOptions,
 ) -> Vec<AppliedRule> {
-    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = crate::dom::bindings::may_run_script_and_node(cx, element);
+    // Asking for the rules that match is an observation boundary. A read of the style of a detached document can arrive
+    // while mutation facts are still staged, which the committed arrangement does not know.
+    let (_, read) = begin_layout_read(element.document());
+    if has_pending_transaction(element.document(), read) {
+        flush(&mut main_thread, element.document());
+    }
     let styled_element = match pseudo_element {
         Some(pseudo_element) => referenced_element(element, pseudo_element),
         None => Some(element),

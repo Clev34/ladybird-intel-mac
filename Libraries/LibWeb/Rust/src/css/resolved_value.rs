@@ -13,10 +13,8 @@ use crate::css::color_resolution::{
     ColorResolutionInput, Rgba, SerializationBehavior, descriptor_for_color_type, resolve_color_mix,
     resolve_relative_form, to_color,
 };
-use crate::css::computed_value_types::{
-    ComputedLengthPercentageOrAuto, ComputedShadow, ComputedStyleValueHandle, TransformValues,
-};
-use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups, resolve_calc_to_px_without_rounding};
+use crate::css::computed_value_types::{ComputedLengthPercentageOrAuto, ComputedShadow, TransformValues};
+use crate::css::computed_value_views::{ComputedValuesView, resolve_calc_to_px_without_rounding};
 use crate::css::css_enums::{box_sizing, keyword, positioning, writing_mode};
 use crate::css::css_pixels::{
     CssPixelRect, CssPixels, FfiCssPixelRect, FfiCssPixelSize, MAX_INTEGER_VALUE, MIN_INTEGER_VALUE,
@@ -36,9 +34,9 @@ use crate::css::style_value_arc::StyleValueArc;
 use crate::css::transform_functions::multiply_transform_functions;
 use crate::css::value_codes::{COLOR_SYNTAX_LEGACY, COLOR_SYNTAX_MODERN, COLOR_TYPE_RGB};
 use crate::dom::cssom_view::{forced_read, principal_box};
+use crate::layout::host_reads::{layout_row_containing_block_if_live, layout_row_flags};
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
-use crate::layout::script_entries::FfiAnchorSizedProperty;
-use crate::layout::shell_reads::{layout_row_containing_block_if_live, layout_row_flags};
+use crate::layout::script_entries::{FfiAnchorSizedProperty, box_model, content_size};
 use crate::painting::ffi::FfiBoxModelMetrics;
 use crate::painting::style_queries::is_scroll_container;
 use crate::render_state::DocumentHost;
@@ -351,16 +349,16 @@ fn absolute_length_px(value: &StyleValueData) -> Option<f64> {
     }
 }
 
-fn handle_value(handle: &ComputedStyleValueHandle) -> Option<&StyleValueData> {
-    // SAFETY: A non-null handle points at the style value the group payload retains.
-    unsafe { handle.pointer.cast::<StyleValueData>().as_ref() }
-}
-
 fn style_value_for_length_percentage_or_auto(value: &ComputedLengthPercentageOrAuto) -> StyleValueArc {
     if value.is_auto {
         return keyword_value(keyword::AUTO);
     }
-    retained(handle_value(&value.value).expect("a computed length-percentage holds a value"))
+    retained(
+        value
+            .value
+            .optional_data()
+            .expect("a computed length-percentage holds a value"),
+    )
 }
 
 /// The value of a length-percentage against `reference`, in pixels and without rounding.
@@ -457,7 +455,7 @@ fn resolved_transform(
     transform_values: &TransformValues,
     reference_box: impl FnOnce() -> CssPixelRect,
 ) -> StyleValueArc {
-    if transform_values.transformations.pointer.is_null() {
+    if transform_values.transformations.optional_data().is_none() {
         return keyword_value(keyword::NONE);
     }
 
@@ -476,7 +474,7 @@ fn resolved_transform(
         &transform_values.scale,
     ]
     .iter()
-    .filter(|handle| !handle.pointer.is_null())
+    .filter(|handle| handle.optional_data().is_some())
     .count();
     let resolved_transforms = &transform_values.resolved_transforms;
     // SAFETY: The list holds `length` transforms while the style lives.
@@ -529,26 +527,13 @@ struct ResolvedValueBox<'a> {
 }
 
 pub(crate) fn node_style(host: &DocumentHost, node: NodeSlotId) -> ComputedValuesView<'_> {
-    let groups = crate::layout::shell_reads::layout_row_style(host, node);
-    assert!(!groups.is_null(), "a layout node has a style");
+    let style = crate::layout::host_reads::layout_row_style(host, node).expect("a layout node has a style");
     // SAFETY: The style of a layout node stays live while the host reads the node.
-    ComputedValuesView::of_record_groups(unsafe { &*groups.cast::<StyleRecordGroups>() })
+    unsafe { style.view() }
 }
 
 pub(crate) fn has_committed_box(host: &DocumentHost, node: NodeSlotId) -> bool {
     crate::painting::ffi::render_state_has_paintable_row(host, node)
-}
-
-fn box_model(host: &DocumentHost, node: NodeSlotId) -> FfiBoxModelMetrics {
-    let mut metrics = FfiBoxModelMetrics::default();
-    crate::layout::script_entries::layout_script_paintable_box_model(host, node, &mut metrics);
-    metrics
-}
-
-fn content_size(host: &DocumentHost, node: NodeSlotId) -> FfiCssPixelSize {
-    let mut size = FfiCssPixelSize::default();
-    crate::layout::script_entries::layout_script_paintable_content_size(host, node, &mut size);
-    size
 }
 
 fn transform_reference_box(host: &DocumentHost, node: NodeSlotId) -> CssPixelRect {
@@ -616,7 +601,7 @@ impl ResolvedValueBox<'_> {
             if margin.is_auto {
                 return length_value(0.0);
             }
-            if let Some(pixels) = handle_value(&margin.value).and_then(absolute_length_px) {
+            if let Some(pixels) = margin.value.optional_data().and_then(absolute_length_px) {
                 return length_value(pixels);
             }
         }
@@ -638,7 +623,7 @@ impl ResolvedValueBox<'_> {
         };
         // INTEROP: Chrome and Safari exclude the adjustment that satisfies an over-constrained block's inline-size
         //          equation.
-        let value = handle_value(&margin.value);
+        let value = margin.value.optional_data();
         if let Some(pixels) = value.filter(|_| !margin.is_auto).and_then(absolute_length_px) {
             return resolved_length(pixels);
         }
@@ -672,7 +657,9 @@ impl ResolvedValueBox<'_> {
             let display = self.style.display();
             if !display.is_internal_table()
                 && !display.is_table_inside()
-                && let Some(pixels) = handle_value(&padding.value)
+                && let Some(pixels) = padding
+                    .value
+                    .optional_data()
                     .filter(|_| !padding.is_auto)
                     .and_then(absolute_length_px)
                 && pixels >= f64::from(MIN_INTEGER_VALUE)
@@ -692,7 +679,7 @@ impl ResolvedValueBox<'_> {
     ) -> StyleValueArc {
         if !self.svg_sizing_properties_apply
             || !self.has_used_box(self.node, self.style)
-            || crate::layout::shell_reads::row_is_fragmented_inline(self.host, self.node)
+            || crate::layout::host_reads::row_is_fragmented_inline(self.host, self.node)
         {
             return self.computed(property);
         }
@@ -722,7 +709,7 @@ impl ResolvedValueBox<'_> {
         //     the precision that layout units would lose. Layout saturates lengths beyond the range of layout
         //     units, so those are reported as saturated. A box laid out with one of its position-try-fallbacks entries
         //     has the insets of that position option instead.
-        let value = handle_value(&side.value).filter(|_| !side.is_auto);
+        let value = side.value.optional_data().filter(|_| !side.is_auto);
         let uses_position_try_fallback =
             || crate::layout::script_entries::layout_script_uses_position_try_fallback(self.host, self.principal_node);
         if let Some(pixels) = value
@@ -845,7 +832,10 @@ impl ResolvedValueBox<'_> {
         match property {
             property_id::BACKGROUND_COLOR => {
                 let element_style = self.element_style;
-                let value = handle_value(&element_style.background().background_color_style_value)
+                let value = element_style
+                    .background()
+                    .background_color_style_value
+                    .optional_data()
                     .expect("the background group holds a color value");
                 resolve_color_style_value(
                     &retained(value),
@@ -982,9 +972,15 @@ impl ResolvedValueBox<'_> {
                 // The transform-origin property is a resolved value special case property like height. [CSSOM]
                 let values = style.transform();
                 style_value_for_transform_origin(
-                    handle_value(&values.transform_origin_x).expect("transform-origin has an x offset"),
-                    handle_value(&values.transform_origin_y).expect("transform-origin has a y offset"),
-                    handle_value(&values.transform_origin_z),
+                    values
+                        .transform_origin_x
+                        .optional_data()
+                        .expect("transform-origin has an x offset"),
+                    values
+                        .transform_origin_y
+                        .optional_data()
+                        .expect("transform-origin has a y offset"),
+                    values.transform_origin_z.optional_data(),
                     self.reference_box_if_used(),
                 )
             }
@@ -996,8 +992,14 @@ impl ResolvedValueBox<'_> {
                 };
                 let values = style.transform();
                 style_value_for_transform_origin(
-                    handle_value(&values.perspective_origin_x).expect("perspective-origin has an x offset"),
-                    handle_value(&values.perspective_origin_y).expect("perspective-origin has a y offset"),
+                    values
+                        .perspective_origin_x
+                        .optional_data()
+                        .expect("perspective-origin has an x offset"),
+                    values
+                        .perspective_origin_y
+                        .optional_data()
+                        .expect("perspective-origin has a y offset"),
                     None,
                     Some(reference_box),
                 )
@@ -1260,7 +1262,7 @@ pub(crate) fn resolved_value_of_style(record: &Record, boxless: BoxlessStyle, pr
             used_color(ui.accent_color.color.resolve(current_color))
         }
         property_id::CARET_COLOR => used_color(ui.caret_color.color.resolve(current_color)),
-        property_id::BACKGROUND_COLOR => match handle_value(&background.background_color_style_value) {
+        property_id::BACKGROUND_COLOR => match background.background_color_style_value.optional_data() {
             Some(value) if !value_depends_on_current_color(value) => retained(value),
             _ => used_color(background.background_color.resolve(current_color)),
         },
@@ -1338,9 +1340,15 @@ pub(crate) fn resolved_value_of_style(record: &Record, boxless: BoxlessStyle, pr
         }
         property_id::TOUCH_ACTION => resolve_touch_action_style_value(&computed()),
         property_id::TRANSFORM_ORIGIN => style_value_for_transform_origin(
-            handle_value(&transform.transform_origin_x).expect("transform-origin has an x offset"),
-            handle_value(&transform.transform_origin_y).expect("transform-origin has a y offset"),
-            handle_value(&transform.transform_origin_z),
+            transform
+                .transform_origin_x
+                .optional_data()
+                .expect("transform-origin has an x offset"),
+            transform
+                .transform_origin_y
+                .optional_data()
+                .expect("transform-origin has a y offset"),
+            transform.transform_origin_z.optional_data(),
             None,
         ),
         property_id::MIN_HEIGHT | property_id::MIN_WIDTH => {

@@ -90,6 +90,7 @@ fn record_of<C: Command>(command: &C) -> Record {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Call {
+    LoseContext,
     DestroyContext,
     SetSharedCommandBuffer {
         size: usize,
@@ -101,10 +102,6 @@ enum Call {
         frames: Vec<u32>,
     },
     WaitUntilPublishedCommandsExecuted,
-    SendCommands {
-        records: Vec<Record>,
-        frames: Vec<u32>,
-    },
     SendCommandsWrittenToSharedMemory {
         records: Vec<Record>,
         frames: Vec<u32>,
@@ -133,6 +130,7 @@ struct MockReplayer {
     shared_command_buffer: RefCell<Option<MockMemory>>,
     last_published_flush_sequence_number: Cell<u64>,
     refuses_shared_memory: Cell<bool>,
+    is_gone: Cell<bool>,
     executes_at_once: Cell<bool>,
     wait_succeeds: Cell<bool>,
     sync_replies: RefCell<VecDeque<Vec<u8>>>,
@@ -150,6 +148,7 @@ impl MockReplayer {
             shared_command_buffer: RefCell::new(None),
             last_published_flush_sequence_number: Cell::new(0),
             refuses_shared_memory: Cell::new(false),
+            is_gone: Cell::new(false),
             executes_at_once: Cell::new(true),
             wait_succeeds: Cell::new(true),
             sync_replies: RefCell::new(VecDeque::new()),
@@ -248,15 +247,20 @@ impl Transport for MockTransport {
         Some(42)
     }
 
+    fn lose_context(&self) {
+        self.replayer.called(Call::LoseContext);
+    }
+
     fn destroy_context(&self) {
         self.replayer.called(Call::DestroyContext);
     }
 
-    fn set_shared_command_buffer(&self, buffer: &MockMemory) {
+    fn set_shared_command_buffer(&self, buffer: &MockMemory) -> bool {
         self.replayer.shared_command_buffer.replace(Some(buffer.clone()));
         self.replayer.last_published_flush_sequence_number.set(0);
         self.replayer
             .called(Call::SetSharedCommandBuffer { size: buffer.len() });
+        !self.replayer.is_gone.get()
     }
 
     fn send_commands_from_shared_buffer(
@@ -294,13 +298,6 @@ impl Transport for MockTransport {
         }
         self.replayer.called(Call::WaitUntilPublishedCommandsExecuted);
         wait_succeeds
-    }
-
-    fn send_commands(&self, commands: &[u8], frames: &[u32]) {
-        self.replayer.called(Call::SendCommands {
-            records: records_in(commands),
-            frames: frames.to_vec(),
-        });
     }
 
     fn send_commands_written_to(&self, memory: &MockMemory, size_in_bytes: usize, frames: &[u32]) {
@@ -635,10 +632,11 @@ fn a_flush_comes_before_the_frame_that_would_exceed_the_pending_frames() {
 }
 
 #[test]
-fn without_a_shared_buffer_commands_are_sent_as_bytes() {
+fn without_a_shared_buffer_each_flush_gets_memory_of_its_own() {
     let replayer = MockReplayer::new();
     replayer.refuses_shared_memory.set(true);
     let recorder = replayer.recorder(SMALL_CAPACITY);
+    replayer.refuses_shared_memory.set(false);
     assert_eq!(replayer.take_calls(), []);
 
     record_viewport(&recorder);
@@ -647,7 +645,7 @@ fn without_a_shared_buffer_commands_are_sent_as_bytes() {
     recorder.flush_commands();
     assert_eq!(
         replayer.take_calls(),
-        [Call::SendCommands {
+        [Call::SendCommandsWrittenToSharedMemory {
             records: vec![record_of(&VIEWPORT), frame_record(0)],
             frames: vec![70]
         }]
@@ -658,7 +656,40 @@ fn without_a_shared_buffer_commands_are_sent_as_bytes() {
     let data = vec![5u8; MAX_PENDING_COMMAND_BYTES];
     recorder.buffer_sub_data(GL_ARRAY_BUFFER, 0, data.len() as i64, &data);
     let calls = replayer.take_calls();
-    assert!(matches!(calls.as_slice(), [Call::SendCommands { records, .. }] if records.len() == 1));
+    assert!(
+        matches!(calls.as_slice(), [Call::SendCommandsWrittenToSharedMemory { records, .. }] if records.len() == 1)
+    );
+}
+
+#[test]
+fn the_context_is_lost_when_there_is_no_memory_to_send_commands_in() {
+    let replayer = MockReplayer::new();
+    replayer.refuses_shared_memory.set(true);
+    let recorder = replayer.recorder(SMALL_CAPACITY);
+    record_viewport(&recorder);
+    assert_eq!(replayer.take_calls(), []);
+    recorder.flush_commands();
+    assert_eq!(replayer.take_calls(), [Call::LoseContext]);
+
+    replayer.refuses_shared_memory.set(false);
+    let recorder = replayer.recorder(SMALL_CAPACITY);
+    record_viewport(&recorder);
+    replayer.take_calls();
+    replayer.refuses_shared_memory.set(true);
+    let data_larger_than_region = vec![5u8; 2 * SMALL_CAPACITY];
+    recorder.buffer_sub_data(
+        GL_ARRAY_BUFFER,
+        0,
+        data_larger_than_region.len() as i64,
+        &data_larger_than_region,
+    );
+    assert_eq!(
+        replayer.take_calls(),
+        [
+            sent_from_shared_buffer(0, vec![record_of(&VIEWPORT)], 1),
+            Call::LoseContext
+        ]
+    );
 }
 
 #[test]
@@ -1185,7 +1216,7 @@ fn a_record_with_more_data_than_expected_gets_its_room_once_the_data_is_given_ba
         replayer.take_calls(),
         [
             sent_from_shared_buffer(0, vec![buffer_sub_data_record(&data), record_of(&VIEWPORT)], 2),
-            Call::SendCommands {
+            Call::SendCommandsWrittenToSharedMemory {
                 records: vec![buffer_sub_data_record(&data_larger_than_region)],
                 frames: Vec::new()
             }
@@ -1298,6 +1329,7 @@ fn without_a_shared_buffer_borrowed_data_of_any_size_is_recorded_in_order() {
     let replayer = MockReplayer::new();
     replayer.refuses_shared_memory.set(true);
     let recorder = replayer.recorder(SMALL_CAPACITY);
+    replayer.refuses_shared_memory.set(false);
 
     record_viewport(&recorder);
     let data = [5u8; 16];
@@ -1308,7 +1340,7 @@ fn without_a_shared_buffer_borrowed_data_of_any_size_is_recorded_in_order() {
     recorder.flush_commands();
     assert_eq!(
         replayer.take_calls(),
-        [Call::SendCommands {
+        [Call::SendCommandsWrittenToSharedMemory {
             records: vec![
                 record_of(&VIEWPORT),
                 buffer_sub_data_record(&data),
@@ -1327,7 +1359,7 @@ fn without_a_shared_buffer_borrowed_data_of_any_size_is_recorded_in_order() {
     });
     assert_eq!(
         replayer.take_calls(),
-        [Call::SendCommands {
+        [Call::SendCommandsWrittenToSharedMemory {
             records: vec![record_of(&VIEWPORT), buffer_sub_data_record(&data)],
             frames: Vec::new()
         }]
@@ -1507,6 +1539,30 @@ fn a_call_of_the_transport_can_mark_the_context_lost() {
     });
     assert!(recorder.is_lost());
     transport_loses_the_context(false);
+}
+
+#[test]
+fn a_context_whose_replayer_is_gone_from_the_start_is_lost() {
+    let gone_replayer = MockReplayer::new();
+    gone_replayer.is_gone.set(true);
+    assert!(gone_replayer.recorder(SMALL_CAPACITY).is_lost());
+
+    let recorder = MockReplayer::new().recorder(SMALL_CAPACITY);
+    assert!(!recorder.is_lost());
+    recorder.set_lost();
+    recorder.restore(MockTransport {
+        replayer: Rc::clone(&gone_replayer),
+    });
+    assert!(recorder.is_lost());
+    gone_replayer.take_calls();
+    record_viewport(&recorder);
+    recorder.flush_commands();
+    assert_eq!(gone_replayer.take_calls(), []);
+
+    recorder.restore(MockTransport {
+        replayer: MockReplayer::new(),
+    });
+    assert!(!recorder.is_lost());
 }
 
 #[test]

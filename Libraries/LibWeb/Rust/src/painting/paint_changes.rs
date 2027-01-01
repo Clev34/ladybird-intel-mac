@@ -8,7 +8,7 @@
 //! user scrolled, what is selected, and the state of the chrome the host draws.
 
 use super::ffi::ScrollDirection;
-use super::host::{FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts};
+use super::host::{FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, NavigableContainerPaintFacts};
 use super::image_map_areas::PublishedImageMapArea;
 use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
@@ -20,11 +20,11 @@ use super::record::change_ticks::RowPaintChange;
 use super::replaced_paint_facts::{ImagePaintFacts, ReplacedPaintFacts, VideoPaintFacts};
 use super::selection::HighlightStyleRecords;
 use super::visual_context::dirty::VisualContextBoxDirtyKind;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::entry_node::{EntryHost, EntryNode, LentNode};
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::view_transition_tree::view_transition_image_paint_facts;
@@ -280,10 +280,9 @@ pub(crate) fn queue(host: &DocumentHost, change: PaintChange) {
     host.queue_change(ArenaChange::Paint(change));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_viewport_scroll_offset(host: &DocumentHost, offset: FfiCssPixelPoint) {
+pub(crate) fn set_viewport_scroll_offset(host: &DocumentHost, offset: CssPixelPoint) {
     host.note_scrolled_since_layout_update();
-    queue(host, PaintChange::SetViewportScrollOffset(offset.into()));
+    queue(host, PaintChange::SetViewportScrollOffset(offset));
 }
 
 /// Hands the render state the boxes the selection highlights, ending in a range from `start_offset` to `end_offset`.
@@ -413,13 +412,7 @@ pub(crate) fn render_state_sync_highlight_pseudo_styles(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_scrollbar_hidden(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    direction: ScrollDirection,
-    hidden: bool,
-) {
+pub(crate) fn set_scrollbar_hidden(host: &DocumentHost, node: NodeSlotId, direction: ScrollDirection, hidden: bool) {
     let change = PaintChange::SetScrollbarHidden {
         node,
         direction,
@@ -469,11 +462,10 @@ pub(crate) fn set_canvas_paint_facts(host: &DocumentHost, element: StyleNodeID, 
 
 /// The navigable container paints the compositor context of its content, if it has one: where that changed, so does
 /// what its row paints.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_navigable_container_paint_facts(
+pub(crate) fn set_navigable_container_paint_facts(
     host: &DocumentHost,
     node: NodeSlotId,
-    facts: FfiNavigableContainerPaintFacts,
+    facts: NavigableContainerPaintFacts,
 ) {
     let facts = ReplacedPaintFacts::NavigableContainer(facts);
     queue_replaced_paint_facts(host, MarkedBox::Row(node), facts);
@@ -526,19 +518,6 @@ pub(crate) fn queue_generated_image_paint_facts(host: &DocumentHost, node: NodeS
         MarkedBox::Row(node),
         ReplacedPaintFacts::Image(generated_image_paint_facts(image)),
     );
-}
-
-/// See [`queue_paint_facts_of_node`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn painting_queue_paint_facts_of_node(
-    host: EntryHost<'_>,
-    row: NodeSlotId,
-    kind: NodeKind,
-    node: Option<&LentNode>,
-) {
-    let (mut main_thread, host) = host.enter();
-    let node = node.map(|node| node.hold(&main_thread));
-    queue_paint_facts_of_node(&mut main_thread, host, row, kind, node);
 }
 
 /// Has the box `row` of `kind` paint what the node `node` it stands for, if any, shows beside its style.
@@ -638,8 +617,7 @@ pub(crate) fn publish_image_map_areas(host: &DocumentHost, node: NodeSlotId, are
 }
 
 /// Notes a style change of `node` for its visual contexts: one that changes their structure, or only their values.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_note_visual_context_style_change(
+pub(crate) fn render_state_note_visual_context_style_change(
     host: &DocumentHost,
     node: NodeSlotId,
     changes_structure: bool,
@@ -653,8 +631,7 @@ pub extern "C" fn render_state_note_visual_context_style_change(
     host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_visual_context_request_full_rebuild(
+pub(crate) fn visual_context_request_full_rebuild(
     host: &DocumentHost,
     scope: crate::painting::visual_context::dirty::VisualContextUpdateScope,
 ) {
@@ -676,7 +653,7 @@ pub(crate) fn take_visual_context_trace(
     host: &DocumentHost,
     wait: impl crate::render_state::RenderWait,
 ) -> Vec<crate::painting::visual_context::trace::TraceLine> {
-    crate::layout::shell_reads::read_arena(host, wait, (), |arena, ()| {
+    crate::layout::host_reads::read_arena(host, wait, (), |arena, ()| {
         arena
             .paint_state_mut()
             .visual_context

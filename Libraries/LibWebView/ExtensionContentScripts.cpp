@@ -20,7 +20,6 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionRegistry.h>
-#include <LibWebView/NavigationLoader.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -50,54 +49,36 @@ static bool may_put_content_into(Extension const& extension, WebContentPage cons
     return extension.may_run_in(page.client().is_private()) && !document.is_the_browsers_own();
 }
 
-static String fallback_origin(NavigationLoader const& loader, Web::HTML::DocumentInitialization const& document)
+// The origin that supplied the content of a document whose URL does not name it.
+static Optional<URL::Origin> fallback_origin(Web::HTML::DocumentInitialization const& document)
 {
     auto const& url = document.creation_url;
-    if (url.scheme() == "blob"sv)
-        return loader.result().blob_content_script_origin;
-    auto is_blank = Web::HTML::url_matches_about_blank(url) || Web::HTML::url_matches_about_srcdoc(url);
-    if (url.scheme() == "data"sv || (document.origin.is_opaque() && is_blank)) {
-        auto const& creator = loader.creator_origin();
-        if (creator.has_value())
-            return creator->is_opaque() ? loader.creator_content_script_precursor() : creator->serialize();
+    if (!url.scheme().is_one_of("blob"sv, "data"sv) && !Web::HTML::url_matches_about_blank(url) && !Web::HTML::url_matches_about_srcdoc(url))
         return {};
-    }
-    if (is_blank)
-        return document.origin.serialize();
-    return {};
+    return document.origin.is_opaque() ? document.origin.precursor_origin() : document.origin;
 }
 
-void add_to_population(WebContentPage& page, NavigationLoader const& loader, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation& population)
+void add_to_document(CanonicalDocument& document, Web::HTML::DocumentInitialization& initialization, Optional<DocumentCreator> const& initiator)
 {
-    if (!population.document.has_value() || !populated_document || populated_document->id() != population.document->initialization.document_id)
+    if (document.is_the_browsers_own() || document.id() != initialization.document_id)
         return;
-    auto& document = *population.document;
-    if (populated_document->is_the_browsers_own())
-        return;
-    auto& initialization = document.initialization;
-    auto fallback_url = fallback_origin(loader, initialization);
-    if (initialization.origin.is_opaque()) {
-        auto const& url = initialization.creation_url;
-        if (has_flag(initialization.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin) && url.scheme().is_one_of("http"sv, "https"sv))
-            populated_document->set_content_script_precursor(url.origin().serialize());
-        else
-            populated_document->set_content_script_precursor(fallback_url);
-    }
 
     auto const& extensions = Application::extension_registry().extensions();
     if (extensions.is_empty())
         return;
-    auto navigable = page.traversable().find(population.navigable_id);
-    if (!navigable.has_value())
+    auto* navigable = document.navigable();
+    if (!navigable || !document.host())
         return;
+    auto& page = *document.host();
 
     auto principal_url = principal_url_of(*navigable, initialization.origin);
     if (!navigable->parent() && Web::HTML::url_matches_about_blank(initialization.creation_url)
-        && !initialization.origin.is_opaque() && loader.creator_origin() == initialization.origin)
+        && !initialization.origin.is_opaque() && initiator.has_value() && initiator->origin == initialization.origin)
         principal_url = URL::Parser::basic_parse(initialization.origin.serialize());
+    auto fallback_url = fallback_origin(initialization).map([](auto const& origin) { return origin.serialize(); }).value_or(String {});
     HashTable<u64> extensions_with_content_scripts;
     for (auto const& extension : extensions) {
-        if (!may_put_content_into(*extension, page, *populated_document))
+        if (!may_put_content_into(*extension, page, document))
             continue;
         if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, fallback_url, !navigable->parent(), page.client().is_private()); scripts.has_value()) {
             initialization.content_scripts.append(scripts.release_value());
@@ -110,26 +91,7 @@ void add_to_population(WebContentPage& page, NavigationLoader const& loader, Can
                 extensions_with_content_scripts.set(extension->user_script_serial());
         }
     }
-    populated_document->did_get_content_scripts(move(extensions_with_content_scripts));
-}
-
-// The documents that extensions put scripts into, with the load serials of those extensions. A document that went away
-// stays until the next injection.
-static HashMap<Web::HTML::CrossProcessId, HashTable<u64>>& injected_documents()
-{
-    static NeverDestroyed<HashMap<Web::HTML::CrossProcessId, HashTable<u64>>> documents;
-    return *documents;
-}
-
-static void cancel_injections_of(Extension const&);
-
-void extension_did_unload(Extension const& extension)
-{
-    cancel_injections_of(extension);
-    injected_documents().remove_all_matching([&](auto const&, auto& load_serials) {
-        load_serials.remove(extension.load_serial());
-        return load_serials.is_empty();
-    });
+    document.did_get_content_scripts(move(extensions_with_content_scripts));
 }
 
 // NB: The document has the content scripts that matched as it was created, so those decide, and not the URLs that the
@@ -143,7 +105,7 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
 {
     if (!may_put_content_into(extension, page, document))
         return false;
-    if (auto injected = injected_documents().get(document.id()); injected.has_value() && injected->contains(extension.load_serial()))
+    if (document.extensions_with_injected_scripts().contains(extension.load_serial()))
         return true;
     // NB: The document got the content scripts of the extensions that had loaded then. An extension that loaded again
     //     since, with the same UUID, gave it none of its own.
@@ -424,14 +386,8 @@ void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraver
     };
 
     if (is_script) {
-        // NB: The documents that went away put nothing in the way of the scripts of the documents that took their IDs.
-        HashTable<Web::HTML::CrossProcessId> live_documents;
-        for_each_hosted_navigable([&](WebContentPage&, CanonicalNavigable const& navigable) {
-            live_documents.set(navigable.active_document().id());
-        });
-        injected_documents().remove_all_matching([&](auto const& id, auto const&) { return !live_documents.contains(id); });
         for (auto const& target : targets)
-            injected_documents().ensure(target.navigable->active_document().id()).set(extension.load_serial());
+            target.navigable->active_document().did_get_injected_script(extension.load_serial());
     }
 
     auto pending = adopt_own(*new PendingInjection {
@@ -476,7 +432,7 @@ static void stop_awaiting_documents(Function<bool(Web::HTML::CrossProcessId, Ref
     });
 }
 
-static void cancel_injections_of(Extension const& extension)
+void extension_did_unload(Extension const& extension)
 {
     pending_injections().remove_all_matching([&](auto& injection) {
         if (injection->extension_load_serial != extension.load_serial())

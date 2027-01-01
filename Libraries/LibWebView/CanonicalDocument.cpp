@@ -5,9 +5,7 @@
  */
 
 #include <LibURL/ExtensionScheme.h>
-#include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
-#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -135,7 +133,7 @@ URL::Origin CanonicalDocument::site_for_cookies() const
 
 bool CanonicalDocument::may_share_a_process_with_tabs_of_its_origin() const
 {
-    if (!is_top_level() || m_origin.is_opaque() || m_web_ui_host.has_value() || m_is_local_file_content)
+    if (!is_top_level() || m_origin.is_opaque())
         return false;
 
     auto const& scheme = m_origin.scheme();
@@ -152,11 +150,7 @@ void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
     m_host = move(host);
     if (m_host) {
         m_relevant_global_object->agent().set_hosting_process_if_unset(m_host->client());
-        // The process makes the document's requests through the RequestServer of the document's top-level site.
-        m_host->client().request_server_site_bindings().bind_sites_of(*this);
-        if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value())
-            m_host->client().did_host_document_of_site(site.release_value());
-        m_host->client().note_hosted_document(*this);
+        m_host->client().did_host_document(*this);
     } else {
         m_navigation_client = nullptr;
     }
@@ -167,27 +161,11 @@ void CanonicalDocument::set_navigation_client(RefPtr<PartitionedRequestServerCli
     m_navigation_client = move(client);
 }
 
-// NB: Only a navigation the UI process admitted to a file: URL creates a document from one.
-void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore const* blob_url_store, URL::Origin const& resource_origin)
-{
-    m_is_local_file_content = m_creation_url.scheme() == "file"sv
-        || (m_creation_url.scheme() == "blob"sv
-            && blob_url_store
-            && blob_url_store->is_entry_of_local_file_content(Utf16String::from_utf8(m_creation_url.serialize(URL::ExcludeFragment::Yes)), resource_origin));
-}
-
 bool CanonicalDocument::is_sandboxed_with_content() const
 {
     return m_origin.is_opaque()
         && has_flag(m_active_sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedOrigin)
         && !Web::HTML::url_matches_about_blank(m_creation_url);
-}
-
-Optional<URL::Origin> CanonicalDocument::sandboxed_document_precursor() const
-{
-    if (!is_sandboxed_with_content())
-        return {};
-    return m_origin.precursor_origin();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active

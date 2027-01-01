@@ -8,10 +8,10 @@
 
 use super::timeline::{ScrollNodeStableId, ScrollTimelineBoxes, ScrollTimelineSource};
 use crate::css::css_enums::{positioning, scroller};
+use crate::css::style::sheet_input::host_if_made;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::cssom_view::{
-    document_and_host, document_element, forced_read, layout_node, principal_box,
-    scrolling_element_without_layout_update,
+    document_element, forced_read, layout_node, principal_box, scrolling_element_without_layout_update,
 };
 use crate::dom::document::{UpdateLayoutReason, update_layout};
 use crate::dom::node_ref::NodeRef;
@@ -21,6 +21,7 @@ use crate::layout::node_data::{GENERATED_FOR_LAST_SYNTHETIC, NodeSlotId};
 use crate::painting::style_queries;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -81,7 +82,7 @@ fn scroll_timeline_source(main_thread: &MainThread<'_>, source: ScrollTimelineSo
             // Whether a box is a scroll container depends on its used overflow, which is visible for a body whose
             // overflow is propagated to the viewport. The document element stands for the viewport.
             let root = document_element(document);
-            let host = document_and_host(main_thread, document);
+            let host = host_if_made(document);
             // NB: The nearest ancestor scroll container is the nearest one along the containing block chain, so an
             //     absolutely positioned box skips the ancestors that don't establish its containing block, as in
             //     other engines.
@@ -159,9 +160,7 @@ pub(crate) fn row_of(
     if pseudo_element < GENERATED_FOR_LAST_SYNTHETIC {
         let style_node = element.style_node_id()?;
         let identities = host.row_identities(forced_read());
-        return identities
-            .bound_pseudo_element_row(style_node, pseudo_element + 1)
-            .filter(|&row| identities.shell_facts(row).is_some());
+        return identities.bound_pseudo_element_row(style_node, pseudo_element + 1);
     }
     layout_node(main_thread, host, referenced_element(element, pseudo_element)?)
 }
@@ -183,12 +182,10 @@ pub(crate) unsafe fn find_scroll_timeline_boxes(source: ScrollTimelineSource, is
     let propagates_to_viewport = Some(element) == document_element(document)
         || Some(element) == scrolling_element_without_layout_update(&main_thread, document);
 
-    let host = document_and_host(&main_thread, document)?;
+    let host = host_if_made(document)?;
     let (scroller, scroller_style_node) = if propagates_to_viewport {
         let identities = host.row_identities(forced_read());
-        let row = identities
-            .bound_viewport_row()
-            .filter(|&row| identities.shell_facts(row).is_some())?;
+        let row = identities.bound_viewport_row()?;
         (row, 0)
     } else {
         let row = layout_node(&main_thread, host, element)?;
@@ -234,18 +231,16 @@ pub(crate) unsafe fn find_scroll_timeline_boxes(source: ScrollTimelineSource, is
 ///
 /// # Safety
 /// Must be called on the main thread, with the elements `source` names live.
-pub(crate) unsafe fn source_for_observation(source: ScrollTimelineSource, is_view: bool) -> Option<NonNull<c_void>> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub(crate) unsafe fn source_for_observation(
+    main_thread: &mut MayRunScript<'_>,
+    source: ScrollTimelineSource,
+    is_view: bool,
+) -> Option<NonNull<c_void>> {
     if let Some((target, _)) = anonymous_target(source) {
         if is_view {
             // The values of subject, source, and currentTime are all computed when any of them is requested or
             // updated.
-            update_layout(
-                &mut main_thread,
-                target.document(),
-                UpdateLayoutReason::ViewTimelineSource,
-            );
+            update_layout(main_thread, target.document(), UpdateLayoutReason::ViewTimelineSource);
 
             // If the source or subject of a ViewTimeline is an element whose principal box does not exist, [...] then
             // the ViewTimeline is inactive.
@@ -253,7 +248,7 @@ pub(crate) unsafe fn source_for_observation(source: ScrollTimelineSource, is_vie
             let mut element = Some(target);
             while let Some(current) = element {
                 let style = current
-                    .read(&main_thread)
+                    .read(main_thread)
                     .as_element()
                     .and_then(|element| element.installed_style());
                 if style.is_none_or(|style| style.computed_values().display().is_none()) {
@@ -270,12 +265,8 @@ pub(crate) unsafe fn source_for_observation(source: ScrollTimelineSource, is_vie
         ) {
             // The nearest scroll container is the nearest one by used overflow, which layout decides. So is whether the
             // body element is the scrollingElement that stands for the viewport in quirks mode.
-            update_layout(
-                &mut main_thread,
-                target.document(),
-                UpdateLayoutReason::ScrollTimelineSource,
-            );
+            update_layout(main_thread, target.document(), UpdateLayoutReason::ScrollTimelineSource);
         }
     }
-    scroll_timeline_source(&main_thread, source).map(host_element)
+    scroll_timeline_source(main_thread, source).map(host_element)
 }

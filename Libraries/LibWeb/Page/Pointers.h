@@ -21,12 +21,6 @@
 // the pens, and the events they fire. An EventHandler makes the cell as the first pointer reaches its navigable.
 // NB: The structs live on the stack, for the call they are passed to or from.
 
-namespace Web::CSS::ComputedValuesFFI {
-
-struct ComputedCursor;
-
-}
-
 namespace Web {
 
 // The page that the mouse is on and the input event being handled.
@@ -169,7 +163,8 @@ struct ContextMenuTarget {
 struct ContextMenuText {
     // The raw misspelled word at the mouse, whose reference this holds, or 0 for none.
     FlatPtr misspelled_word { 0 };
-    GC::Ptr<DOM::Range> selected_range;
+    // A range of its own of what is selected where the menu opens, if a text fragment can be generated for it.
+    GC::Ptr<DOM::Range> range_for_text_fragment;
     // Whether something is selected where the menu opens, which has no range where it spans shadow roots.
     bool has_selection { false };
 };
@@ -187,7 +182,6 @@ enum class PressEvent : u8 {
     GoesToContent,
     IsTracked,
     TakesFocus,
-    ChangesKeyboardScrollTarget,
 };
 
 enum class MouseRelease : u8 {
@@ -241,7 +235,7 @@ void web_page_pointers_update_hover(GC::ForeignCell&, MouseContext const&, Hover
 DOM::RustFFI::EventResult web_page_pointers_handle_drag_and_drop(GC::ForeignCell&, MouseContext const&, DragEvent::Type, MouseInput const&, DraggedFile* files, size_t file_count);
 void web_page_pointers_record_mouse_position(GC::ForeignCell&, MouseInput const&, bool handles_outdated_input);
 void web_page_pointers_mouse_state(GC::ForeignCell const&, MouseState&);
-DOM::Node* web_page_pointers_node_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
+i64 web_page_pointers_element_id_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
 DOM::Range* web_page_pointers_dictionary_lookup_range_at(GC::ForeignCell&, CSSPixelPoint visual_viewport_position);
 bool web_page_find_context_menu_target(ContextMenu const&, ContextMenuTarget&);
 void web_page_pointers_select_text_for_context_menu(GC::ForeignCell&, ContextMenu const&, DOM::Node const* link, ContextMenuText&);
@@ -273,7 +267,7 @@ void web_page_adopt_async_scroll_offsets(DOM::Document*);
 GC::ForeignCell* web_page_scrolling_of_compositor_context(DOM::Document*, CompositorContextId);
 void web_page_note_press_event(DOM::Document*, PressEvent);
 void web_page_note_hover_may_be_stale(DOM::Document*);
-bool web_page_show_image_cursor(DOM::Document*, CSS::ComputedValuesFFI::ComputedCursor const*, u32 index, Compositing::RustFFI::NodeSlotId owner_slot, Compositing::RustFFI::NodeSlotId painted_for_slot);
+void web_page_show_image_cursor(DOM::Document*, Gfx::DecodedImageFrame const*, i32 hotspot_x, i32 hotspot_y);
 void web_page_set_caret_hit_test_debug_rect(DOM::Document*, CSSPixelRect const*);
 void web_page_forward_hover_to_remote_content(DOM::Node* container, CSSPixelPoint const* position, CSSPixelPoint screen_position, u32 buttons, u32 modifiers);
 }

@@ -11,10 +11,10 @@
 use crate::css::element_states::is_being_activated;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_disabled_state;
-use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::layout_invalidation::set_needs_repaint_and_hit_test;
 use ak::Utf16StringUnits;
 
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::element::Element;
 use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
@@ -48,6 +48,7 @@ use crate::html::radio_button_group;
 use crate::painting::host::FfiFormControlPaintFacts;
 use crate::painting::paint_changes::set_form_control_paint_facts;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The value of the attribute `name` of `element`, limited to only non-negative numbers, or -1.
 pub(crate) fn non_negative_attribute(element: Element<'_>, name: usize) -> i64 {
@@ -72,7 +73,7 @@ pub(crate) fn is_resettable(element: NodeRef) -> bool {
 
 /// Invokes the reset algorithm of `element`, a resettable element, which its class defines.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn reset_algorithm(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     let class = element.class_id();
     if let Some(reset_algorithm) = element_steps::reset_algorithm(class) {
         reset_algorithm(main_thread, element);
@@ -88,7 +89,7 @@ pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, element: NodeRef
 
 /// Step 2 of resetting `form`, once the reset event it fired was not canceled.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset
-pub(crate) fn reset_resettable_elements(main_thread: &mut MainThread<'_>, form: NodeRef) {
+pub(crate) fn reset_resettable_elements(main_thread: &mut MayRunScript<'_>, form: NodeRef) {
     // 2. If reset is true, then invoke the reset algorithm of each resettable element whose form owner is form.
     // NB: Whether an element is resettable depends on its class and on whether it is a form-associated custom element,
     //     which no reset algorithm changes, so the elements are picked out before any of them runs. A reset algorithm
@@ -116,7 +117,7 @@ pub(crate) fn reset_resettable_elements(main_thread: &mut MainThread<'_>, form: 
 /// inserted yet, for the parser, which only takes the Text and Checkbox states of an input element.
 ///
 /// The element must be new, not connected and without style.
-pub(crate) fn run_reset_algorithm_of_new_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_reset_algorithm_of_new_element(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if element.class_id() == NodeClassId::HTMLInputElement {
         input_state::reset_algorithm_of_new_input(main_thread, element);
         return;
@@ -125,7 +126,7 @@ pub(crate) fn run_reset_algorithm_of_new_element(main_thread: &mut MainThread<'_
 }
 
 /// https://w3c.github.io/webdriver/#dfn-clear-algorithm
-pub(crate) fn run_clear_algorithm(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_clear_algorithm(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if let Some(clear_algorithm) = element_steps::clear_algorithm(element.class_id()) {
         clear_algorithm(main_thread, element);
         return;
@@ -138,7 +139,7 @@ pub(crate) fn run_clear_algorithm(main_thread: &mut MainThread<'_>, element: Nod
 /// The attribute change steps of `element`, a form-associated element, for a change to its attribute without a namespace
 /// whose local name is `local_name`, which had a value before where `had_value` is set.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     local_name: Utf16StringUnits<'_>,
     had_value: bool,
@@ -171,11 +172,13 @@ pub(crate) fn is_submit_button(main_thread: &MainThread<'_>, element: NodeRef) -
             match core.class_state() {
                 // - the type attribute is in the Auto state, both the command and commandfor content attributes are not
                 //   present, and the parent node is not a select element; or
-                // FIXME: Check that the parent node is not a select element.
                 BUTTON_TYPE_STATE_AUTO => {
                     let button = as_element(main_thread, element);
                     !has_attribute(button, ak::fly_string_raw!("command"))
                         && !has_attribute(button, ak::fly_string_raw!("commandfor"))
+                        && element
+                            .parent()
+                            .is_none_or(|parent| !parent.class_id().is_a(NodeClassId::HTMLSelectElement))
                 }
                 // - the type attribute is in the Submit Button state.
                 BUTTON_TYPE_STATE_SUBMIT => true,
@@ -337,7 +340,7 @@ pub(crate) fn queue_form_control_paint_facts(main_thread: &MainThread<'_>, input
     let Some(style_node) = input.style_node_id() else {
         return;
     };
-    let Some(host) = layout_node_arena_host(input.document(), false) else {
+    let Some(host) = host_if_made(input.document()) else {
         return;
     };
     let facts = FfiFormControlPaintFacts {

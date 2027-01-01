@@ -570,15 +570,6 @@ void WebContentPage::begin_top_level_load(URL::URL const& url)
     }
 }
 
-void WebContentPage::request_close()
-{
-    // The frontend may destroy the view immediately after this for pages that cannot prompt during beforeunload.
-    // Keep owning the WebContent close until the page reports that its top-level traversable has been closed.
-    m_detached_close_pending = true;
-    client().did_change_activity();
-    async_request_close();
-}
-
 void WebContentPage::discard()
 {
     async_discard_embedded_page();
@@ -779,6 +770,7 @@ void WebContentPage::close(WebContentProcessLost process_lost)
     ExtensionWebRequests::page_did_close(*this);
     ExtensionWebNavigation::page_did_close(*this);
     Passkeys::page_did_close(*this);
+    end_web_locks();
     m_is_open = false;
     m_page_requests.cancel_all();
     // NB: The process can outlive the page, for the shared workers it runs, or for other pages.
@@ -1088,7 +1080,7 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
     // NB: The process creating the navigable holds documentState's other fields, and reports its ID with the navigable's
     //     state.
     auto& document_state = *initial_entry.value()->document_state;
-    document_state.initiator_origin = document->origin();
+    document_state.initiator = document->as_creator();
     document_state.origin = document->origin();
 
     traversable.insert(*this, *parent_navigable, frame_id, move(container), move(hosted_state), initial_entry.release_value(), move(document), operation_id);
@@ -3869,7 +3861,7 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
             return;
         }
     }
-    target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
+    (void)target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
 }
 
 Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigation(CanonicalNavigable const& navigable, WebContentPage& page, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
@@ -3884,7 +3876,7 @@ Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigatio
         .page_id = page.id(),
         .client_context = navigation_source_client_context(navigable, fetch_client),
         .inherited_url = move(inherited_url),
-        .content_script_precursor = navigable.active_document().content_script_precursor(),
+        .isolation_key = navigable.active_document().isolation_key(),
         .active_sandboxing_flag_set = navigable.active_document().active_sandboxing_flag_set(),
         .embedder_policy = navigable.active_document().embedder_policy(),
         .session = page.client().session().make_weak_ptr(),
@@ -4051,12 +4043,15 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
         return;
     }
 
+    auto const* source = ongoing_navigation->retry->initiator.get_pointer<SourceOfNavigation>();
+    DocumentCreator initiator { checking->start_request.initiator_origin, source ? source->isolation_key : Optional<IsolationKey> {} };
     auto population_request = Web::HTML::create_navigation_population_request(
         navigable_id, ongoing_navigation->url, navigation_id, move(checking->start_request),
         Application::the().allocate_ui_process_cross_process_id(),
         navigable->target_name());
     population_request.target_snapshot_params.sandboxing_flags |= navigable->snapshot_target_snapshot_params().sandboxing_flags;
-    ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0)));
+    auto descriptor = Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0);
+    ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(descriptor, move(initiator)));
     ongoing_navigation->history_change = CanonicalNavigation::HistoryChange {
         .history_handling = population_request.history_handling,
         .user_involvement = population_request.user_involvement,
@@ -4101,9 +4096,7 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
             // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to
             //    run these steps:
             // NB: The UI process ran the task's checks, and the page to host the document runs the rest.
-            auto population = weak_loader->take_population();
-            ExtensionContentScripts::add_to_population(*host, *weak_loader, weak_loader->populated_document(), population);
-            host->async_populate_navigation(move(population));
+            host->async_populate_navigation(weak_loader->take_population());
         });
 
     // A navigation that fetches with a source document the UI process found no record of ends without its navigation
@@ -5151,7 +5144,7 @@ void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartReques
     auto outside_settings = hosted_environment(request.outside_settings.id);
     if (!outside_settings.has_value())
         return;
-    WorkerAgentManager::the().register_dedicated_worker(client(), *outside_settings, move(request), move(end));
+    WorkerAgentManager::the().register_dedicated_worker(client(), client().request_server_site_bindings(), *outside_settings, move(request), move(end));
 }
 
 Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId environment_id)
@@ -5193,6 +5186,16 @@ void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadca
 {
     if (auto settings = hosted_environment(message.environment_id); settings.has_value())
         WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, client(), client().is_private());
+}
+
+void WebContentPage::did_issue_web_lock_command(Web::WebLocks::LockCommand command)
+{
+    WebLockRegistry::the().handle_command(*this, &client().session(), hosted_environment(command.environment_id).ptr(), command);
+}
+
+void WebContentPage::send_web_lock_notice(Web::WebLocks::LockNotice notice)
+{
+    client().async_web_lock_notice(move(notice));
 }
 
 void WebContentPage::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply)
@@ -5445,17 +5448,25 @@ Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResp
     return view.has_value() ? view->playing_audio_indicator_transitions() : Vector<bool> {};
 }
 
-void WebContentPage::did_request_close_tab_for_testing()
+void WebContentPage::did_request_close_tab_for_testing(bool prompt_to_unload)
 {
-    if (displays_tab())
-        view().close_tab_for_testing();
+    auto view = traversable().view();
+    if (!view.has_value())
+        return;
+    if (prompt_to_unload)
+        view->request_close();
+    else if (displays_tab())
+        view->close_tab_for_testing();
 }
 
 void WebContentPage::did_request_crash_of_remote_frame_processes_for_testing()
 {
-    traversable().for_each_in_subtree([](CanonicalNavigable& child_frame) {
-        if (child_frame.has_remote_host())
-            child_frame.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+    traversable().for_each_in_inclusive_subtree([](CanonicalNavigable& navigable) {
+        if (navigable.has_remote_host())
+            navigable.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+        navigable.for_each_pending_host([](WebContentPage& host) {
+            host.async_debug_request("crash-current-page"sv, ""sv);
+        });
         return IterationDecision::Continue;
     });
 }
@@ -5558,8 +5569,7 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentPage::did_add_b
     if (!document.has_value())
         return { {}, 0 };
 
-    auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    auto added_entry = client().session().blob_url_store->add_an_entry(move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor());
+    auto added_entry = client().session().blob_url_store->add_an_entry(move(entry), document->as_creator(), WeakPtr<WebContentClient> { client() });
     return { move(added_entry.url), added_entry.token };
 }
 

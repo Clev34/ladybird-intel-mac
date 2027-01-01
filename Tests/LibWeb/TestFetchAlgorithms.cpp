@@ -737,7 +737,7 @@ TEST_CASE(an_error_from_a_request_body_stream_aborts_or_terminates_the_fetch)
     EXPECT(record->calls.is_empty());
 }
 
-// The network step reads a request body from its stream, whose pull aborts the fetch and spins the event loop until
+// The network step reads a request body from its stream, whose pull aborts the fetch and pauses the event loop until
 // the fetch has ended.
 TEST_CASE(a_request_body_stream_that_aborts_its_fetch_while_the_network_step_reads_it_ends_the_fetch_once)
 {
@@ -750,7 +750,10 @@ TEST_CASE(a_request_body_stream_that_aborts_its_fetch_while_the_network_step_rea
     auto& heap = GC::Heap::the();
     auto pull = GC::create_function(heap, GC::captures(harness.settings, commands), [](auto& settings, auto& commands) {
         find_controller(*token_of_fetch_for("/pulled"sv))->abort(*settings);
-        run_tasks_until(GC::Heap::the(), GC::create_function(GC::Heap::the(), GC::captures(commands), [](auto& commands) { return commands->steps.contains_slow("end of fetch 1"sv); }));
+        auto pause = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
+        auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [] { });
+        deadline->start();
+        Core::EventLoop::current().spin_until([&] { return commands->steps.contains_slow("end of fetch 1"sv) || !deadline->is_active(); });
         return Web::WebIDL::create_resolved_promise_for(*settings);
     });
     auto record = make_ref_counted<AlgorithmCalls>();
@@ -3183,12 +3186,14 @@ static GC::Ref<Web::DOM::Document> create_document_of_page(Web::Page& page)
     return *traversable->active_document();
 }
 
-// One of each network activity, of the RequestServer request with the id.
-static Vector<TransportActivity> each_network_activity(u64 request_id)
+// One of each network activity. Requests of several RequestServers can have the same request ID.
+static Vector<TransportActivity> each_network_activity(u64 transport_id)
 {
+    Web::Fetch::Engine::RequestId const request_id { 1 };
     Vector<TransportActivity> activities;
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::RequestStarted {
             .url = URL::Parser::basic_parse("https://example.com/upload"sv).release_value(),
             .method = "POST",
@@ -3201,7 +3206,8 @@ static Vector<TransportActivity> each_network_activity(u64 request_id)
         },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::ResponseHeaders {
             .status_code = 200,
             .reason_phrase = "OK"_string,
@@ -3210,11 +3216,13 @@ static Vector<TransportActivity> each_network_activity(u64 request_id)
         },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::ResponseBodyBytes { Core::ImmutableBytes::adopt(MUST(ByteBuffer::copy("world"sv.bytes()))) },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::RequestFinished {
             .total_size = 5,
             .timing_info = { .encoded_body_size = 5 },

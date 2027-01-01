@@ -37,13 +37,13 @@ use crate::editing::algorithms::{
     BoundaryPoint, child_at_index, editing_ignores_content, is_block_display, is_br, is_prohibited_paragraph_child,
     is_text, next_in_pre_order, previous_in_pre_order, resolved_keyword,
 };
+use crate::layout::host_reads::layout_row_containing_block_if_live;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts::kind_is_replaced_box;
 use crate::layout::query::inline_cursor::{LineEdge, OppositeRun, RunExtent};
 use crate::layout::script_entries::{
     CaretPositionInLayout, layout_script_forced_break_ends_empty_line, page_padding_box_rect,
 };
-use crate::layout::shell_reads::layout_row_containing_block_if_live;
 use crate::painting::ffi::{
     FfiInlineCaretPosition, FfiInlineCaretPositionKind, FfiInlineLine, FfiOptionalCssPixels,
     render_state_adjacent_caret_line, render_state_caret_inline_coordinate, render_state_caret_line,
@@ -55,10 +55,13 @@ use crate::painting::ffi::{
 };
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage::MainThreadToken;
+use crate::stage::MayRunScript;
 use crate::unicode::Segmenter;
 use ak::character_types::is_ascii_space;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     safe fn unicode_code_point_has_punctuation_general_category(code_point: u32) -> bool;
     safe fn unicode_code_point_has_separator_general_category(code_point: u32) -> bool;
     safe fn unicode_code_point_has_symbol_general_category(code_point: u32) -> bool;
@@ -256,7 +259,7 @@ fn grapheme_boundary_without_segmenter(
 
 /// The state of one caret navigation over a document whose layout `host` holds, which reads the layout in `read`.
 struct Navigator<'a, 'm> {
-    main_thread: &'a mut MainThread<'m>,
+    main_thread: &'a mut MayRunScript<'m>,
     document: NodeRef,
     host: &'a DocumentHost,
     read: &'a BegunRead,
@@ -306,19 +309,13 @@ impl<'m> Navigator<'_, 'm> {
 
     /// The row of the layout node of `node`, if it has one.
     fn layout_row(&self, node: NodeRef) -> Option<NodeSlotId> {
-        let identities = self.host.row_identities(self.read);
-        let row = if node.node_type() == NodeType::DOCUMENT_NODE {
-            identities.bound_viewport_row()
-        } else {
-            identities.bound_row(node.read(self.main_thread()).core().style_node_id()?)
-        };
-        row.filter(|&row| identities.shell_facts(row).is_some())
+        self.host.row_identities(self.read).row_of(node)
     }
 
     fn row_kind(&self, row: NodeSlotId) -> NodeKind {
         self.host
             .row_identities(self.read)
-            .shell_facts(row)
+            .row_facts(row)
             .map_or(NodeKind::Unset, |facts| facts.kind)
     }
 
@@ -362,7 +359,7 @@ impl<'m> Navigator<'_, 'm> {
     /// The DOM node the row stands for, which is `hint` where it stands for `hint`.
     fn dom_node_of_row(&mut self, row: NodeSlotId, hint: Option<NodeRef>) -> Option<NodeRef> {
         let identities = self.host.row_identities(self.read);
-        let facts = identities.shell_facts(row)?;
+        let facts = identities.row_facts(row)?;
         if identities.identity_flags(row) & NodeFlag::Anonymous as u32 != 0 {
             return None;
         }
@@ -1836,12 +1833,15 @@ pub(crate) struct EditingEntry {
 
 /// Runs `steps` with the layout of `document` as an editing command reads it: with the host of its style engine, in the
 /// forced read of the call that runs the command. Answers none where no style engine tracks the document.
-pub(crate) fn read_layout_for_editing<R>(
-    main_thread: &mut MainThread<'_>,
+pub(crate) fn read_layout_for_editing<'host, T: MainThreadToken<'host>, R>(
+    main_thread: &mut T,
     document: NodeRef,
-    steps: impl FnOnce(&mut MainThread<'_>, &DocumentHost, &BegunRead) -> R,
+    steps: impl FnOnce(&mut T, &DocumentHost, &BegunRead) -> R,
 ) -> Option<R> {
-    let host: *const DocumentHost = document.read(main_thread).document_core().style_engine_host()?;
+    let host: *const DocumentHost = document
+        .read(main_thread.main_thread())
+        .document_core()
+        .style_engine_host()?;
     // SAFETY: The host of the document's style engine lives as long as the document, which the caller keeps alive.
     let host = unsafe { &*host };
     let read = host.begun_read_of_script_call(crate::render_state::ScriptForcedRead::at_script_entry(&EditingEntry {
@@ -1853,7 +1853,7 @@ pub(crate) fn read_layout_for_editing<R>(
 /// Runs `steps` with a navigation over `document`, as an editing command that reads layout does: in the forced read of
 /// the call that runs the command. Answers none where no style engine tracks the document.
 fn navigate_for_editing<R>(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     steps: impl FnOnce(&mut Navigator<'_, '_>) -> R,
 ) -> Option<R> {
@@ -1870,7 +1870,7 @@ fn navigate_for_editing<R>(
 }
 
 pub(crate) fn mouse_paragraph_bounds(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     text: NodeRef,
     offset: u32,
 ) -> (BoundaryPoint, BoundaryPoint) {
@@ -1889,7 +1889,7 @@ pub(crate) enum CharacterArrowStep {
 }
 
 pub(crate) fn selection_runs_opposite(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     start: BoundaryPoint,
     end: BoundaryPoint,
     rtl: bool,
@@ -1910,7 +1910,7 @@ pub(crate) fn selection_runs_opposite(
 }
 
 pub(crate) fn character_arrow_origin(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     location: EditingCaretLocation,
 ) -> EditingCaretLocation {
     let (focus, _, downstream) = location;
@@ -1924,7 +1924,7 @@ pub(crate) fn character_arrow_origin(
 }
 
 pub(crate) fn character_arrow_step(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     location: EditingCaretLocation,
     rtl: bool,
     forward: bool,
@@ -1962,9 +1962,9 @@ pub(crate) fn character_arrow_step(
 }
 
 /// Where a caret at offset `offset` of `node` in `document`, with a downstream affinity where `downstream` holds, moves
-/// to by a character in `direction`, for an editing command, if it moves anywhere. Runs no script.
+/// to by a character in `direction`, for an editing command, if it moves anywhere. Can update style and layout.
 pub(crate) fn move_caret_by_character_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     (node, offset, downstream): (NodeRef, usize, bool),
     direction: SelectionDirection,
@@ -1989,9 +1989,9 @@ pub(crate) fn move_caret_by_character_for_editing(
 }
 
 /// The caret location editing uses for a caret at offset `offset` of `node` in `document`, with a downstream affinity
-/// where `downstream` holds: the location in editable leaf content that is the same caret position. Runs no script.
+/// where `downstream` holds: the location in editable leaf content that is the same caret position. Can update style and layout.
 pub(crate) fn canonical_location_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     (node, offset, downstream): (NodeRef, usize, bool),
 ) -> (NodeRef, usize) {
@@ -2008,9 +2008,9 @@ pub(crate) fn canonical_location_for_editing(
 
 /// The deep equivalent of a visible position at offset `offset` of `node` in `document`, with a downstream affinity
 /// where `downstream` holds: the most upstream of the locations that are the same caret position as the location
-/// editing uses for it. Runs no script.
+/// editing uses for it. Can update style and layout.
 pub(crate) fn deep_equivalent_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
 ) -> (NodeRef, usize) {
@@ -2038,9 +2038,9 @@ impl From<Location> for EditingCaretLocation {
     }
 }
 
-/// [`deep_equivalent_for_editing`], with the affinity of the deep equivalent. Runs no script.
+/// [`deep_equivalent_for_editing`], with the affinity of the deep equivalent. Can update style and layout.
 pub(crate) fn deep_equivalent_location_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
 ) -> EditingCaretLocation {
@@ -2052,9 +2052,9 @@ pub(crate) fn deep_equivalent_location_for_editing(
 }
 
 /// Where a caret at `location` in `document` moves to by a character in `direction`, with the affinity it has there,
-/// if it moves anywhere. Runs no script.
+/// if it moves anywhere. Can update style and layout.
 pub(crate) fn move_caret_location_by_character_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
     direction: SelectionDirection,
@@ -2076,7 +2076,7 @@ pub(crate) fn move_caret_location_by_character_for_editing(
 /// What comes first next to `location` in `document`, within the block that holds it, in the direction `forward` says,
 /// if a block holds it. Brings the layout up to date for the node of `location` first. Runs no script.
 pub(crate) fn adjacent_content_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
     forward: bool,
@@ -2093,7 +2093,7 @@ pub(crate) fn adjacent_content_for_editing(
 /// Whether `location` in `document`, the deep equivalent of a visible position, is before or after the block that
 /// holds it, rather than inside it. Reads whatever layout there is. Runs no script.
 pub(crate) fn is_before_or_after_containing_block_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
 ) -> bool {
@@ -2106,7 +2106,7 @@ pub(crate) fn is_before_or_after_containing_block_for_editing(
 /// The canonical location of `location` in `document` for extending a selection in `direction`, if there is one. Runs
 /// no script.
 pub(crate) fn canonical_location_for_extension_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
     direction: SelectionDirection,
@@ -2126,7 +2126,7 @@ pub(crate) fn canonical_location_for_extension_for_editing(
     reason = "the function takes the arguments of a caret movement"
 )]
 pub(crate) fn move_caret_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
     alteration: SelectionAlteration,
@@ -2149,9 +2149,9 @@ pub(crate) fn move_caret_for_editing(
     .map(Into::into)
 }
 
-/// The inline-axis coordinate of the caret at `location` in `document`, if it has one. Runs no script.
+/// The inline-axis coordinate of the caret at `location` in `document`, if it has one. Can update style and layout.
 pub(crate) fn inline_coordinate_for_editing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     location: EditingCaretLocation,
 ) -> Option<CssPixels> {
@@ -2163,9 +2163,9 @@ pub(crate) fn inline_coordinate_for_editing(
 
 /// The offset and the affinity of the caret location one grapheme step from `offset` in `text` in `direction`, if
 /// there is one. At a soft wrap, the offset has a caret position at the end of the earlier line (where not
-/// `downstream`) and at the start of the next, and a step visits both. Runs no script.
+/// `downstream`) and at the start of the next, and a step visits both. Can update style and layout.
 pub(crate) fn text_location_after_character_step(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     text: NodeRef,
     offset: usize,
     downstream: bool,

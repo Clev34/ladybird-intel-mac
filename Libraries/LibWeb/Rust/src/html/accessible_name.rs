@@ -12,8 +12,9 @@ use std::collections::HashSet;
 use ak::{Utf16FlyString, Utf16StringUnits};
 
 use crate::css::css_enums::{content_visibility, visibility};
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::collection::for_each_label;
-use crate::dom::cssom_view::{document_and_host, forced_read, layout_node};
+use crate::dom::cssom_view::{forced_read, layout_node};
 use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
@@ -52,6 +53,7 @@ use crate::layout::script_entries::{generated_content_accessible_text, rendered_
 use crate::painting::style_queries;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use libwebcommon_rust::infra::character_types;
 use libwebcommon_rust::infra::strings::{split_on_ascii_whitespace, strip_and_collapse_ascii_whitespace};
 
@@ -150,7 +152,7 @@ impl TextSources {
 }
 
 struct Computation<'a, 'b> {
-    main_thread: &'a mut MainThread<'b>,
+    main_thread: &'a mut MayRunScript<'b>,
     sources: &'a mut TextSources,
     visited_nodes: HashSet<NodePointer>,
     role_lookup: RoleLookup,
@@ -172,7 +174,7 @@ impl Computation<'_, '_> {
     /// The layout of the document of `node`, once it is up to date for `node`.
     fn updated_layout(&mut self, node: NodeRef) -> Option<&'static DocumentHost> {
         update_layout_if_needed_for_node(self.main_thread, node, UpdateLayoutReason::NavigableSelectedText);
-        document_and_host(self.main_thread, node.document())
+        host_if_made(node.document())
     }
 
     /// The text of the generated content of the pseudo-element of kind `generated_for` on `element`.
@@ -236,8 +238,7 @@ impl Computation<'_, '_> {
     }
 
     fn has_layout_node(&self, node: NodeRef) -> bool {
-        document_and_host(self.main_thread, node.document())
-            .is_some_and(|host| layout_node(self.main_thread, host, node).is_some())
+        host_if_made(node.document()).is_some_and(|host| layout_node(self.main_thread, host, node).is_some())
     }
 
     fn is_hidden(&self, element: NodeRef) -> bool {
@@ -307,7 +308,7 @@ impl Computation<'_, '_> {
         {
             return Some(self.password_mask(input));
         }
-        if let Some(host) = document_and_host(self.main_thread, text.document())
+        if let Some(host) = host_if_made(text.document())
             && let Some(slot) = layout_node(self.main_thread, host, text)
         {
             let rendered_text = rendered_text_of_text_row(host, slot);
@@ -908,13 +909,13 @@ fn to_flat_string(text: &[u16]) -> ak::Utf16String {
 
 /// The accessible name of `node`, and whether its title supplied it.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
-pub(crate) fn accessible_name(main_thread: &mut MainThread<'_>, node: NodeRef) -> (ak::Utf16String, bool) {
+pub(crate) fn accessible_name(main_thread: &mut MayRunScript<'_>, node: NodeRef) -> (ak::Utf16String, bool) {
     accessible_name_with_sources(main_thread, node, &mut TextSources::default())
 }
 
 /// The accessible name of `node`, and whether its title supplied it. Notes in `sources` what the name depends on.
 pub(crate) fn accessible_name_with_sources(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     sources: &mut TextSources,
 ) -> (ak::Utf16String, bool) {
@@ -922,14 +923,14 @@ pub(crate) fn accessible_name_with_sources(
 }
 
 /// Whether `element` has a name from its author: One that its content does not give it.
-pub(crate) fn has_name_from_author(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn has_name_from_author(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> bool {
     !compute_accessible_name(main_thread, element, true, &mut TextSources::default())
         .0
         .is_empty()
 }
 
 fn compute_accessible_name(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     only_names_from_author: bool,
     sources: &mut TextSources,
@@ -953,7 +954,7 @@ fn compute_accessible_name(
 /// description depends on.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_description
 pub(crate) fn accessible_description(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     name_used_title: bool,
     sources: &mut TextSources,

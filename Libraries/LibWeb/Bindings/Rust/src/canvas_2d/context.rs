@@ -17,12 +17,16 @@ use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpac
 use libcompositing_rust::display_list::commands::{Canvas2DShadow, CanvasId};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
+use libgfx_rust::text_layout::ShapingLanguage;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, ScalingMode, WindingRule,
+    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, JoinStyle,
+    ScalingMode, WindingRule,
 };
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, GcRefMut, Realm, Trace, Visitor, Vm};
 
-use libweb_rust::canvas_values::{CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, parse_color};
+use libweb_rust::canvas_values::{
+    CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, color_is_computationally_independent, parse_color,
+};
 
 use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
 use super::compositor_memory::CompositorMemory;
@@ -193,6 +197,10 @@ pub(crate) struct ContextState {
     path_transform: Cell<AffineTransform>,
     #[gc(untraced)]
     backing_storage: RefCell<Option<BackingStorage>>,
+    /// Whether the Compositor is gone that held the backing storage. No other takes its place before the context is
+    /// restored.
+    #[gc(untraced)]
+    backing_storage_is_lost: Cell<bool>,
     #[gc(untraced)]
     backing_storage_memory: CompositorMemory,
     /// OPTIMIZATION: A readback requires a synchronous IPC to the Compositor, so its pixels are reused while no
@@ -246,6 +254,7 @@ impl ContextState {
             path: RefCell::new(empty_path()),
             path_transform: Cell::new(AffineTransform::identity()),
             backing_storage: RefCell::new(None),
+            backing_storage_is_lost: Cell::new(false),
             backing_storage_memory: CompositorMemory::default(),
             cached_readback: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
@@ -367,7 +376,29 @@ impl ContextState {
     }
 
     pub(crate) fn has_backing_storage(&self) -> bool {
-        self.backing_storage.borrow().is_some()
+        !self.backing_storage_is_lost.get() && self.backing_storage.borrow().is_some()
+    }
+
+    /// Answers whether the page has yet to be told of the loss.
+    pub(super) fn lose_backing_storage(&self) -> bool {
+        // NB: A command that the recorder fails to send is one way to find out, so it may be in use.
+        let has_backing_storage = self
+            .backing_storage
+            .try_borrow()
+            .map_or(true, |backing_storage| backing_storage.is_some());
+        if !has_backing_storage || self.backing_storage_is_lost.replace(true) {
+            return false;
+        }
+        !self.context_lost.get()
+    }
+
+    /// Fails while there is no Compositor.
+    pub(super) fn restore_backing_storage(&self) -> bool {
+        self.backing_storage_is_lost.set(false);
+        self.ensure_backing_storage();
+        let is_restored = self.size.get().is_empty() || self.has_backing_storage();
+        self.backing_storage_is_lost.set(!is_restored);
+        is_restored
     }
 
     fn ensure_remote_canvas_context(&self) -> bool {
@@ -394,9 +425,22 @@ impl ContextState {
         true
     }
 
+    /// Tells a new recorder of the drawing states that the context took on without one.
+    pub(super) fn record_drawing_states(&self) {
+        let states = self.states.borrow();
+        self.record_if_ready(|recorder| {
+            for (index, state) in states.iter().enumerate() {
+                if index > 0 {
+                    recorder.save();
+                }
+                recorder.set_transform(state.transform);
+            }
+        });
+    }
+
     pub(crate) fn ensure_backing_storage(&self) {
         let size = self.size.get();
-        if self.has_backing_storage() || size.width <= 0 || size.height <= 0 {
+        if self.backing_storage_is_lost.get() || self.has_backing_storage() || size.width <= 0 || size.height <= 0 {
             return;
         }
         if !self.ensure_remote_canvas_context() {
@@ -495,10 +539,6 @@ impl ContextState {
         pixels
     }
 
-    pub(crate) fn drop_cached_readback(&self) {
-        self.cached_readback.replace(None);
-    }
-
     pub(crate) fn set_size(&self, size: IntSize) {
         if self.size.get() == size {
             return;
@@ -508,12 +548,18 @@ impl ContextState {
     }
 
     pub(crate) fn prepare_for_compositing(&self) {
+        if self.backing_storage_is_lost.get() {
+            return;
+        }
         if let Some(backing_storage) = self.backing_storage.borrow().as_ref() {
             backing_storage.recorder.present();
         }
     }
 
     pub(crate) fn canvas_id(&self) -> Option<CanvasId> {
+        if self.backing_storage_is_lost.get() {
+            return None;
+        }
         self.backing_storage
             .borrow()
             .as_ref()
@@ -635,7 +681,10 @@ impl ContextState {
                     }
                 });
                 let color = if resolved_color.is_none() {
+                    // INTEROP: The specification does not say what a color that needs a style resolves against without a
+                    //          context element. It is invalid in other engines.
                     parse_color(value)
+                        .filter(|color| self.canvas.is_element() || color_is_computationally_independent(color))
                 } else {
                     None
                 };
@@ -676,7 +725,9 @@ impl ContextState {
     }
 
     /// Sets the font of the current drawing state, unless the value is not a CSS font.
-    pub(crate) fn assign_font(&self, vm: &Vm, font: &Utf16String) {
+    ///
+    /// Returns whether the value is a font.
+    pub(crate) fn assign_font(&self, vm: &Vm, font: &Utf16String) -> bool {
         let font_selection = FontSelection::of(&self.drawing_state());
 
         // OPTIMIZATION: Text renderers often assign the font before every glyph, and alternate between a few fonts.
@@ -710,7 +761,7 @@ impl ContextState {
             }
         };
         let Some(parsed_value) = parsed_value else {
-            return;
+            return false;
         };
 
         // NB: A font is only as good as the font environment that chose it, and the text drawing styles it was
@@ -724,12 +775,12 @@ impl ContextState {
                 }
             } else if resolved_font_selection == font_selection {
                 self.drawing_state_mut(vm).font = Some(resolved_font);
-                return;
+                return true;
             }
         }
 
         let Some(resolved_font) = self.canvas.resolve_font(&parsed_value, font_selection) else {
-            return;
+            return false;
         };
         if resolved_font.is_context_independent
             && let Some(entry) = self.font_cache.borrow_mut().last_mut()
@@ -738,6 +789,25 @@ impl ContextState {
             entry.resolved_font = Some((font_selection, resolved_font.clone()));
         }
         self.drawing_state_mut(vm).font = Some(resolved_font);
+        true
+    }
+
+    /// The language of text, as steps 4 to 6 of the text preparation algorithm determine it,
+    /// https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
+    pub(crate) fn text_language(&self) -> ShapingLanguage {
+        // 4. Let language be the target's language.
+        let state = self.drawing_state();
+        // 5. If language is "inherit":
+        if state.language == "inherit" {
+            // 1. Let sourceObject be target's font style source object.
+            // 2. If sourceObject is a canvas element, then set language to the sourceObject's language.
+            // 3. Otherwise:
+            //    1. Assert: sourceObject is an OffscreenCanvas object.
+            //    2. Set language to the sourceObject's inherited language.
+            return self.canvas.language();
+        }
+        // 6. If language is the empty string, then set language to explicitly unknown.
+        ShapingLanguage::from_tag(&state.language.to_utf16())
     }
 
     /// Whether the direction of text is 'rtl', as step 7 of the text preparation algorithm determines it,
@@ -944,6 +1014,34 @@ impl ContextState {
                 recorder.stroke_path(path, &paint, &stroke, compositing);
             });
         }
+        self.did_draw();
+    }
+
+    /// Strokes the path the way the focus ring of an element looks. Nothing in the drawing state other than the clipping
+    /// region and the transform applies to the ring.
+    pub(crate) fn stroke_focus_ring(&self, path: &Path) {
+        if !self.recorder_is_ready() {
+            return;
+        }
+        let Some(color) = self.parse_a_css_color_value(&Utf16String::from_ascii(b"AccentColor")) else {
+            return;
+        };
+        let stroke = Stroke {
+            thickness: 2.0,
+            cap_style: CapStyle::Round,
+            join_style: JoinStyle::Round,
+            miter_limit: 4.0,
+            dash_array: &[],
+            dash_offset: 0.0,
+        };
+        self.record(|recorder| {
+            recorder.stroke_path(
+                path,
+                &Paint::Color(color.in_color_space),
+                &stroke,
+                &Compositing::default(),
+            );
+        });
         self.did_draw();
     }
 

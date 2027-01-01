@@ -24,6 +24,7 @@ use libgfx_rust::{IntRect, IntSize};
 use libweb_rust::compositor::connection::CompositorConnection;
 use std::rc::Rc;
 
+use super::context_loss::lose_context_of_canvas;
 use super::proxy::transport::{ReadPixelsResult, SharedMemory, Transport};
 use super::state::MAX_WEBGL_DRAWING_BUFFER_DIMENSION;
 use crate::compositor_connection::SharedBuffer;
@@ -174,19 +175,25 @@ impl Transport for RemoteContext {
         self.canvas_id.get().map(|canvas_id| canvas_id.0)
     }
 
+    fn lose_context(&self) {
+        if let Some(canvas_id) = self.canvas_id.get() {
+            lose_context_of_canvas(canvas_id.0);
+        }
+    }
+
     fn destroy_context(&self) {
         if let Some(canvas_id) = self.canvas_id.take() {
             self.connection.post(DestroyWebglContext { canvas_id });
         }
     }
 
-    fn set_shared_command_buffer(&self, buffer: &SharedBuffer) {
-        if let Some(canvas_id) = self.canvas_id.get() {
+    fn set_shared_command_buffer(&self, buffer: &SharedBuffer) -> bool {
+        self.canvas_id.get().is_some_and(|canvas_id| {
             self.connection.post_or_lose_compositor(WebglSetCommandBuffer {
                 canvas_id,
                 command_buffer: buffer.for_message(),
-            });
-        }
+            })
+        })
     }
 
     fn send_commands_from_shared_buffer(
@@ -212,15 +219,6 @@ impl Transport for RemoteContext {
             return false;
         };
         self.connection.request(WebglDrainCommandBuffer { canvas_id }).is_some()
-    }
-
-    fn send_commands(&self, commands: &[u8], frames: &[Frame]) {
-        let Some(buffer) = SharedBuffer::create(commands.len()) else {
-            return;
-        };
-        // SAFETY: The buffer has room for the commands, and nothing else writes it yet.
-        unsafe { core::ptr::copy_nonoverlapping(commands.as_ptr(), buffer.as_ptr(), commands.len()) };
-        self.send_commands_written_to(&buffer, commands.len(), frames);
     }
 
     fn send_commands_written_to(&self, memory: &SharedBuffer, size_in_bytes: usize, frames: &[Frame]) {
@@ -257,6 +255,11 @@ impl Transport for RemoteContext {
             canvas_id,
             request: request.to_vec(),
         }) {
+            // NB: Only a context that GL has lost gets an empty reply. The message that says so waits its turn, but the
+            //     page can ask for the error of the context right after this call.
+            if response.reply.is_empty() {
+                lose_context_of_canvas(canvas_id.0);
+            }
             reply.extend_from_slice(&response.reply);
         }
     }

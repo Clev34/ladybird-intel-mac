@@ -158,6 +158,8 @@ pub(crate) fn resolve_predefined_cursor(cursor: u8, shows_text: bool, writing_mo
 
 /// The cursor of a page, which the host hands a hover with its plan: what the page asks its client to show, and the
 /// calls that reach it from any thread. The cursor is retained for as long as a plan holds it.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FfiPageCursor {
@@ -673,6 +675,7 @@ fn monotonic_milliseconds() -> f64 {
         nanoseconds: i64,
     }
     unsafe extern "C" {
+        // None of these runs script, or updates style or layout.
         safe fn clock_gettime(clock: i32, time: &mut Timespec) -> i32;
     }
     #[cfg(target_os = "macos")]
@@ -1354,14 +1357,13 @@ impl Lane {
                 && !leaves_point_to_navigable_container(&source, item.paintable, hit.page_point);
             if is_over_content {
                 let facts = source.replaced_paint_facts(item.paintable)?;
-                let facts = facts
-                    .navigable_container()
-                    .filter(|facts| facts.has_composited_context)?;
+                let facts = facts.navigable_container()?;
+                let composited_context_id = facts.composited_context_id?;
                 let container = source.node(item.paintable)?.style_node?;
                 let origin = content_navigable_rect_or_default(&source, item.paintable, &facts.natural_size).location();
                 let position = hit.page_point.offset_from(origin);
                 nested = Some((
-                    facts.composited_context_id,
+                    composited_context_id,
                     FloatPoint {
                         x: position.x.to_float() * ratio,
                         y: position.y.to_float() * ratio,
@@ -1534,15 +1536,16 @@ impl Lane {
             let facts = arena
                 .replaced_paint_facts(paintable)
                 .and_then(|facts| facts.navigable_container())
-                .filter(|facts| facts.has_composited_context);
-            let (Some(facts), Some(container)) = (facts, arena.dom_node_style_node(paintable)) else {
+                .unwrap_or_default();
+            let (Some(context), Some(container)) = (facts.composited_context_id, arena.dom_node_style_node(paintable))
+            else {
                 return Ok(HoverTarget::Unchanged);
             };
             let origin = content_navigable_rect_or_default(arena, paintable, &facts.natural_size).location();
             let position = topmost.page_point.offset_from(origin);
             return Ok(HoverTarget::Nested {
                 container,
-                context: facts.composited_context_id,
+                context,
                 position: FloatPoint {
                     x: position.x.to_float() * pixel_ratio,
                     y: position.y.to_float() * pixel_ratio,

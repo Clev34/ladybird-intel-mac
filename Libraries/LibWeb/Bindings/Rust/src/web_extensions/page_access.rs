@@ -5,13 +5,14 @@
  */
 
 use libjs_rust::api::{
-    Array, Attribute, DEFAULT_ATTRIBUTES, EcmascriptFunctionObject, ErrorKind, Gc, MarkedVec, NativeFunction, Object,
-    PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Value, Vm, call, construct,
+    Array, Attribute, DEFAULT_ATTRIBUTES, EcmascriptFunctionObject, ErrorKind, Gc, MarkedVec, NativeClosure,
+    NativeFunction, Object, PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm, call,
+    construct,
 };
 
 use libweb_rust::dom::node_class::NodeClassId;
 
-use super::user_scripts::{Membrane, native_function};
+use super::user_scripts::{Membrane, check_membrane_is_live, native_function};
 use crate::bindings::Exception;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::window_from_global_object;
@@ -19,6 +20,7 @@ use crate::bindings::interface::interface_prototype_object;
 use crate::bindings::realm_data::{realm_data, wrapper_world_if_set_up};
 use crate::bindings::world::same_platform_object_in_realm;
 use crate::bindings::wrapper::NODE_INTERFACE_NAMES;
+use crate::html::environments::run_in_realm;
 use crate::html::structured_serialize::clone_with_local_objects;
 
 impl Membrane {
@@ -70,6 +72,81 @@ fn define(vm: &Vm, object: Gc<Object>, name: &str, value: Value) {
     object.define_direct_property(vm, &PropertyKey::from_utf8(name), value, DEFAULT_ATTRIBUTES);
 }
 
+/// The "get" trap of an object of the page that a content script must not look into.
+#[derive(Trace)]
+struct OpaqueGet;
+
+impl NativeClosure for OpaqueGet {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let key = vm.argument(1).to_utf16_string_without_side_effects();
+        let key = String::from_utf16_lossy(&key.to_utf16());
+        vm.throw_completion_with_message(
+            ErrorKind::Error,
+            format!("Permission denied to access property \"{key}\""),
+        )
+    }
+}
+
+#[derive(Trace)]
+struct WrappedObjectGetter {
+    membrane: Membrane,
+}
+
+impl NativeClosure for WrappedObjectGetter {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        check_page_access(vm, self.membrane.api_script_realm)?;
+        self.membrane.unwrap(vm, vm.this_value())
+    }
+}
+
+#[derive(Trace)]
+struct XPCNativeWrapperSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for XPCNativeWrapperSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        check_membrane_is_live(vm, &self.membrane)?;
+        Ok(self.membrane.wrap(vm, vm.argument(0)))
+    }
+}
+
+#[derive(Trace)]
+struct UnwrapSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for UnwrapSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        check_membrane_is_live(vm, &self.membrane)?;
+        self.membrane.unwrap(vm, vm.argument(0))
+    }
+}
+
+#[derive(Trace)]
+struct CloneIntoSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for CloneIntoSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        check_membrane_is_live(vm, &self.membrane)?;
+        clone_into(vm, &self.membrane)
+    }
+}
+
+#[derive(Trace)]
+struct ExportFunctionSteps {
+    membrane: Membrane,
+}
+
+impl NativeClosure for ExportFunctionSteps {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        check_membrane_is_live(vm, &self.membrane)?;
+        export_function(vm, &self.membrane)
+    }
+}
+
 pub(super) fn install(vm: &Vm, realm: Gc<Realm>) {
     if realm_data(vm, realm).page_access_active.replace(true) {
         return;
@@ -77,41 +154,14 @@ pub(super) fn install(vm: &Vm, realm: Gc<Realm>) {
     let window = window_from_global_object(realm.global_object()).expect("content scripts run in a Window");
     let page = window.realm();
     let opaque_handler = Object::create(vm, page, None);
-    let get = NativeFunction::create(
-        vm,
-        page,
-        |vm, _| {
-            let key = vm.argument(1).to_utf16_string_without_side_effects();
-            let key = String::from_utf16_lossy(&key.to_utf16());
-            vm.throw_completion_with_message(
-                ErrorKind::Error,
-                format!("Permission denied to access property \"{key}\""),
-            )
-        },
-        2,
-        &PropertyKey::from_utf8("get"),
-        Some(page),
-        None,
-        None,
-    );
+    let get = NativeFunction::create_closure(vm, OpaqueGet, 2, &PropertyKey::from_utf8("get"), Some(page), None);
     define(vm, opaque_handler, "get", Value::from_object(get.upcast::<Object>()));
     let (membrane, global) = Membrane::new(vm, realm, page, Some(opaque_handler));
     define(vm, realm.global_object(), "wrappedJSObject", Value::from_object(global));
     let node = interface_prototype_object(realm, NODE_INTERFACE_NAMES[NodeClassId::Node.index()]);
     let key = PropertyKey::from_utf8("wrappedJSObject");
-    let getter = NativeFunction::create(
-        vm,
-        membrane,
-        |vm, m| {
-            check_page_access(vm, m.api_script_realm)?;
-            m.unwrap(vm, vm.this_value())
-        },
-        0,
-        &key,
-        Some(realm),
-        Some("get"),
-        None,
-    );
+    let getter =
+        NativeFunction::create_closure(vm, WrappedObjectGetter { membrane }, 0, &key, Some(realm), Some("get"));
     node.define_direct_accessor(
         vm,
         &key,
@@ -120,20 +170,13 @@ pub(super) fn install(vm: &Vm, realm: Gc<Realm>) {
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
 
-    let wrapper = native_function(
-        vm,
-        realm,
-        membrane,
-        |vm, m| Ok(m.wrap(vm, vm.argument(0))),
-        "XPCNativeWrapper",
-        1,
-    );
-    let unwrap = native_function(vm, realm, membrane, |vm, m| m.unwrap(vm, vm.argument(0)), "unwrap", 1);
+    let wrapper = native_function(vm, realm, XPCNativeWrapperSteps { membrane }, "XPCNativeWrapper", 1);
+    let unwrap = native_function(vm, realm, UnwrapSteps { membrane }, "unwrap", 1);
     define(vm, wrapper.as_object(), "unwrap", unwrap);
     define(vm, realm.global_object(), "XPCNativeWrapper", wrapper);
-    let clone = native_function(vm, realm, membrane, clone_into, "cloneInto", 3);
+    let clone = native_function(vm, realm, CloneIntoSteps { membrane }, "cloneInto", 3);
     define(vm, realm.global_object(), "cloneInto", clone);
-    let export = native_function(vm, realm, membrane, export_function, "exportFunction", 3);
+    let export = native_function(vm, realm, ExportFunctionSteps { membrane }, "exportFunction", 3);
     define(vm, realm.global_object(), "exportFunction", export);
 }
 
@@ -192,10 +235,10 @@ fn export_function(vm: &Vm, membrane: &Membrane) -> ThrowCompletionOr<Value> {
     let page = page_realm(vm, membrane, target)?;
     let exported = membrane.page_function(vm, page, function.as_object(), Some(&name));
     if !define_as.is_undefined() {
-        target
-            .as_object()
-            .create_data_property_or_throw(vm, &name, exported)
-            .map_err(|error| Exception::from(error).throw_in_current_realm(vm))?;
+        run_in_realm(vm, page, || {
+            target.as_object().create_data_property_or_throw(vm, &name, exported)
+        })
+        .map_err(|error| Exception::from(error).throw_in_current_realm(vm))?;
     }
     Ok(membrane.view_of(vm, exported))
 }
@@ -213,14 +256,16 @@ pub(super) fn invoke_export(
     }
     let function = Value::from_object(function);
     let result = if constructing {
-        construct(vm, function.as_function(), &arguments.values(), None).map(Value::from_object)
+        membrane
+            .run_in_api_script(vm, || construct(vm, function.as_function(), &arguments.values(), None))
+            .map(Value::from_object)
     } else {
         let this = if vm.this_value().is_nullish() {
             Value::from_object(membrane.api_script_realm.global_environment().global_this_value())
         } else {
             membrane.view_of(vm, vm.this_value())
         };
-        call(vm, function, this, &arguments.values())
+        membrane.run_in_api_script(vm, || call(vm, function, this, &arguments.values()))
     };
     let result = result
         .map_err(|_| Exception::dom("InvalidStateError", "An exception was thrown").throw_in_current_realm(vm))?;
@@ -296,9 +341,11 @@ pub(super) fn invoke_clone(
     check_page_access(vm, source)?;
     let function = Value::from_object(function);
     let result = if constructing {
-        construct(vm, function.as_function(), &args.values(), None).map(Value::from_object)
+        membrane
+            .run_in_api_script(vm, || construct(vm, function.as_function(), &args.values(), None))
+            .map(Value::from_object)
     } else {
-        call(vm, function, Value::UNDEFINED, &args.values())
+        membrane.run_in_api_script(vm, || call(vm, function, Value::UNDEFINED, &args.values()))
     };
     if let Ok(value) = result
         && let Ok(clone) = clone_with_local_objects(vm, source, page, value, reject)

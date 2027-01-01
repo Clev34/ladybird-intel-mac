@@ -11,7 +11,6 @@
 #include <AK/AnyOf.h>
 #include <AK/BuiltinWrappers.h>
 #include <AK/HashTable.h>
-#include <AK/JsonObjectSerializer.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Vector.h>
@@ -19,8 +18,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/CharacterDataInlines.h>
 #include <LibWeb/DOM/Document.h>
@@ -29,11 +26,8 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/NamedNodeMap.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/DOM/ParentNode.h>
-#include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
@@ -54,7 +48,6 @@
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLStyleElement.h>
 #include <LibWeb/HTML/HTMLTableCaptionElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -66,22 +59,14 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/IntersectionObserver/IntersectionObserver.h>
-#include <LibWeb/InvalidateDisplayList.h>
-#include <LibWeb/Layout/LayoutRustBridge.h>
-#include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/RenderDocument.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
-#include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/SVG/TagNames.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
@@ -108,9 +93,8 @@ Node* Node::from_unique_id(UniqueNodeID unique_id)
     return RustFFI::rust_dom_node_from_unique_id(unique_id.value());
 }
 
-Node::Node(VtableProbe)
-    : EventTarget()
-    , m_core {}
+Node::Node(RustMadePrefix prefix)
+    : EventTarget(prefix)
 {
     // NB: libweb_rust reads a node as the NodePrefix it starts with.
     static_assert(sizeof(Node) == sizeof(RustFFI::NodePrefix));
@@ -130,91 +114,12 @@ Node::Node(VtableProbe)
     static_assert(sizeof(CSS::TreeScopeID) == 4 && alignof(CSS::TreeScopeID) == 4);
 }
 
-Node::Node(RustMadePrefix prefix)
-    : EventTarget(prefix)
-{
-}
-
-// NB: libweb_rust skips this for a node whose object it defines whole, and that has neither event target data nor rare
-//     data, once it has released the weak reference to the node's wrapper itself (see NodePrefix::needs_cxx_destroy()
-//     in Rust/src/dom/prefix.rs). A member added to Node, or to a class it derives from, with anything to release must
-//     be added to that check.
 Node::~Node() = default;
-
-Node::RareData::~RareData()
-{
-    RustFFI::rust_dom_registered_observer_list_destroy(&registered_observer_list);
-    RustFFI::rust_dom_rare_extras_destroy(&rust_extras);
-}
-
-// NB: libweb_rust traces the registered observer list and the extras it keeps for the node, see
-//     Rust/src/dom/mutation_observers.rs.
-void Node::RareData::visit_edges(Cell::Visitor& visitor)
-{
-    visitor.visit(child_nodes);
-    visitor.visit(children);
-}
-
-size_t Node::RareData::external_memory_size() const
-{
-    return static_cast<size_t>(registered_observer_list.capacity) * sizeof(RustFFI::RegisteredObserver);
-}
-
-OwnPtr<Node::RareData> Node::create_rare_data() const
-{
-    // NB: libweb_rust reads these fields directly from the node's rare data.
-    static_assert(offsetof(RareData, registered_observer_list) == RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET);
-    static_assert(offsetof(RareData, rust_extras) == RustFFI::RARE_DATA_EXTRAS_OFFSET);
-    static_assert(offsetof(RareData, child_nodes) == RustFFI::RARE_DATA_CHILD_NODES_OFFSET);
-    static_assert(offsetof(RareData, children) == RustFFI::RARE_DATA_CHILDREN_OFFSET);
-    return make<RareData>();
-}
-
-Node::RareData& Node::ensure_rare_data() const
-{
-    if (!m_rare_data) {
-        // NB: From here on, the node dirties itself whenever it is traced, see RareDataField in libweb_rust.
-        GC::remember(&m_rare_data);
-        m_rare_data = create_rare_data();
-    }
-    return *m_rare_data;
-}
-
-// NB: libweb_rust skips this for a node without a node directory slot (see Rust/src/dom/node_objects.rs and
-//     Rust/src/dom/prefix.rs). Anything added here must be added to those checks.
-void Node::finalize()
-{
-    Base::finalize();
-    if (m_node_directory_slot)
-        RustFFI::rust_dom_free_node_directory_slot(this);
-}
 
 UniqueNodeID Node::unique_id() const
 {
     // NB: libweb_rust keeps the node directory, see Rust/src/dom/node_directory.rs.
     return RustFFI::rust_dom_node_unique_id(this);
-}
-
-void Node::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    if (m_rare_data)
-        m_rare_data->visit_edges(visitor);
-}
-
-void Node::visit_cxx_slot_edges(Cell::Visitor& visitor)
-{
-    visit_preserved_wrapper_edges(visitor);
-    if (m_rare_data)
-        m_rare_data->visit_edges(visitor);
-}
-
-size_t Node::external_memory_size() const
-{
-    auto size = Base::external_memory_size();
-    if (m_rare_data)
-        size = JS::saturating_add_external_memory_size(size, m_rare_data->external_memory_size());
-    return size;
 }
 
 extern "C" {
@@ -261,22 +166,6 @@ Utf16String document_type_system_id(DocumentType const& doctype)
     return Utf16String::adopt_raw(RustFFI::rust_dom_document_type_system_id(&doctype));
 }
 
-// https://dom.spec.whatwg.org/#concept-descendant-text-content
-Utf16String Node::descendant_text_content() const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return Utf16String::adopt_raw(RustFFI::rust_dom_descendant_text_content(this));
-}
-
-// https://dom.spec.whatwg.org/#dom-node-textcontent
-Optional<Utf16String> Node::text_content() const
-{
-    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
-    if (auto raw = RustFFI::rust_dom_text_content(this))
-        return Utf16String::adopt_raw(raw);
-    return {};
-}
-
 // https://dom.spec.whatwg.org/#ref-for-dom-node-textcontent%E2%91%A0
 WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& maybe_content)
 {
@@ -289,38 +178,12 @@ WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& ma
     return {};
 }
 
-u64 Node::dom_tree_version() const
-{
-    return RustFFI::rust_dom_dom_tree_version(this);
-}
-
-void Node::bump_dom_tree_version()
-{
-    RustFFI::rust_dom_bump_dom_tree_version(this);
-}
-
-// https://dom.spec.whatwg.org/#dom-node-nodevalue
-Optional<Utf16String> Node::node_value() const
-{
-    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
-    if (auto raw = RustFFI::rust_dom_node_value(this))
-        return Utf16String::adopt_raw(raw);
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
 GC::Ptr<HTML::LocalNavigable> Node::navigable() const
 {
     // To get the node navigable of a node node, return the navigable whose active document is node's node document,
     // or null if there is no such navigable.
     return document().navigable();
-}
-
-// https://dom.spec.whatwg.org/#concept-shadow-including-root
-Node& Node::shadow_including_root()
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return const_cast<Node&>(*RustFFI::rust_dom_shadow_including_root(this));
 }
 
 // NB: Rust lays out the slot, and C++ alone makes and destroys the exception in its storage.
@@ -366,52 +229,13 @@ WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity
     VERIFY_NOT_REACHED();
 }
 
-// https://dom.spec.whatwg.org/#concept-node-insert
-void Node::insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers)
-{
-    // NB: See Rust/src/dom/insert.rs for the algorithm.
-    RustFFI::rust_dom_insert(this, node.ptr(), child.ptr(), suppress_observers);
-}
-
-// https://dom.spec.whatwg.org/#concept-node-pre-insert
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::pre_insert(GC::Ref<Node> node, GC::Ptr<Node> child)
-{
-    // NB: See Rust/src/dom/pre_insert.rs for the algorithm.
-    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), child.ptr())));
-    return node;
-}
-
-// https://dom.spec.whatwg.org/#dom-node-removechild
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::remove_child(GC::Ref<Node> child)
-{
-    // The removeChild(child) method steps are to return the result of pre-removing child from this.
-    return pre_remove(child);
-}
-
-// https://dom.spec.whatwg.org/#concept-node-pre-remove
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::pre_remove(GC::Ref<Node> child)
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/remove.rs, and says whether to throw.
-    if (!RustFFI::rust_dom_pre_remove(this, child.ptr()))
-        return WebIDL::NotFoundError::create("Child does not belong to this node"_utf16);
-    return child;
-}
-
 // https://dom.spec.whatwg.org/#concept-node-append
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::append_child(GC::Ref<Node> node)
 {
     // To append a node node to a node parent: pre-insert node into parent before null.
-    return pre_insert(node, nullptr);
-}
-
-// NB: A node hears of a box the frame in flight built for it as the frame lands, so it may have one already. Only an
-//     element or a text node can.
-bool Node::may_have_layout_box() const
-{
-    if (has_layout_box())
-        return true;
-    auto const* arena = document().layout_node_arena_if_created();
-    return arena && arena->render_document().waits_for_frame() && (is<Element>(*this) || is<Text>(*this));
+    // NB: See Rust/src/dom/pre_insert.rs for the algorithm.
+    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), nullptr)));
+    return node;
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
@@ -422,80 +246,9 @@ void Node::remove(bool suppress_observers)
     RustFFI::rust_dom_remove(this, suppress_observers);
 }
 
-// https://dom.spec.whatwg.org/#concept-node-replace
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::replace_child(GC::Ref<Node> node, GC::Ref<Node> child)
-{
-    // NB: See Rust/src/dom/replace.rs for the algorithm.
-    TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), child.ptr())));
-    return child;
-}
-
-// https://dom.spec.whatwg.org/#concept-node-clone
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, bool subtree, GC::Ptr<Node> parent, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const
-{
-    // To clone a node given a node node and an optional document document (default node’s node document),
-    // boolean subtree (default false), node-or-null parent (default null), and null or a CustomElementRegistry object
-    // fallbackRegistry (default null):
-    if (!document)
-        document = m_core.document;
-
-    // 1. Assert: node is not a document or node is document.
-    VERIFY(!is_document() || this == document.ptr());
-
-    // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. Deeper walks use the list to root
-    //     suspended parents and their copies.
-    RustFFI::HookException exception {};
-    RootedNodeList copies;
-    GC::Ptr<Node> copy;
-    TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &exception, fallback_registry.ptr(), &copies.core(), &copy)));
-    if (!copy)
-        return take_hook_exception(exception);
-    return GC::Ref { *copy };
-}
-
-bool Node::is_editable_or_editing_host() const
-{
-    return RustFFI::rust_dom_is_editable_or_editing_host(this);
-}
-
-bool Node::needs_layout_tree_update() const
-{
-    // A document that has made no layout arena has made no layout tree update mark either.
-    auto identity = style_node_id();
-    auto* arena = document().layout_node_arena_if_created();
-    return identity != 0 && arena && Layout::RustFFI::render_state_needs_layout_tree_update(arena->host(), identity.value());
-}
-
 void Node::set_needs_layout_update(RustFFI::LayoutUpdateReason reason)
 {
     RustFFI::rust_dom_set_needs_layout_update(this, reason);
-}
-
-void Node::mark_box(Layout::RustFFI::FfiBoxMarks marks)
-{
-    RustFFI::rust_dom_mark_box(this, marks);
-}
-
-ParentNode* Node::parent_or_shadow_host()
-{
-    if (is<ShadowRoot>(*this))
-        return host_of(static_cast<ShadowRoot&>(*this));
-    // OPTIMIZATION: A node's parent is always a ParentNode, an element, a document or a DocumentFragment, so it is cast
-    //               without reading its class.
-    return static_cast<ParentNode*>(parent());
-}
-
-Element* Node::parent_or_shadow_host_element()
-{
-    if (is<ShadowRoot>(*this))
-        return host_of(static_cast<ShadowRoot&>(*this));
-    if (!parent())
-        return nullptr;
-    if (is<Element>(*parent()))
-        return static_cast<Element*>(parent());
-    if (is<ShadowRoot>(*parent()))
-        return host_of(static_cast<ShadowRoot&>(*parent()));
-    return nullptr;
 }
 
 // https://drafts.csswg.org/css-shadow-1/#flat-tree
@@ -548,158 +301,6 @@ Element* Node::flat_tree_parent_element()
     return nullptr;
 }
 
-Node const* Node::parent_or_shadow_host_node() const
-{
-    if (is<ShadowRoot>(*this))
-        return host_of(static_cast<ShadowRoot const&>(*this));
-    return parent();
-}
-
-GC::RootVector<GC::Ref<Node>> Node::children_as_vector() const
-{
-    GC::RootVector<GC::Ref<Node>> nodes;
-
-    for_each_child([&](auto& child) {
-        nodes.append(child);
-        return IterationDecision::Continue;
-    });
-
-    return nodes;
-}
-
-// https://dom.spec.whatwg.org/#concept-node-remove
-void Node::remove_all_children(bool suppress_observers)
-{
-    // NB: libweb_rust runs the remove algorithm for each child, see Rust/src/dom/remove.rs, and calls RustDOMHooks for the
-    //     steps whose state C++ keeps.
-    RustFFI::rust_dom_remove_all_children(this, suppress_observers);
-}
-
-// https://dom.spec.whatwg.org/#dom-node-ownerdocument
-GC::Ptr<Document> Node::owner_document() const
-{
-    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
-    return static_cast<Document*>(const_cast<Node*>(RustFFI::rust_dom_owner_document(this)));
-}
-
-// This function tells us whether a node is interesting enough to show up
-// in the DOM inspector. This hides two things:
-// - Non-rendered whitespace
-// - Rendered whitespace between block-level elements
-bool Node::is_uninteresting_whitespace_node() const
-{
-    Layout::ForcedReadScope read { document() };
-    if (!is<Text>(*this))
-        return false;
-    if (!data_of(static_cast<Text const&>(*this)).is_ascii_whitespace())
-        return false;
-    if (!layout_node(read))
-        return true;
-    if (auto parent = layout_node(read)->parent(); parent && parent->is_anonymous())
-        return true;
-    return false;
-}
-
-IterationDecision Node::serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const
-{
-    // In a document whose layout is stale, no box says if whitespace renders, so it's left out, as the whitespace of a
-    // text node without a box is.
-    auto is_uninteresting_whitespace = !child.document().layout_is_up_to_date()
-        ? is<Text>(child) && data_of(static_cast<Text const&>(child)).is_ascii_whitespace()
-        : child.is_uninteresting_whitespace_node();
-    if (is_uninteresting_whitespace)
-        return IterationDecision::Continue;
-    JsonObjectSerializer<Utf16StringBuilder> child_object = MUST(children_array.add_object());
-    child.serialize_tree_as_json(child_object);
-    MUST(child_object.finish());
-    return IterationDecision::Continue;
-}
-
-void Node::serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>& object) const
-{
-    Layout::ForcedReadScope read { document() };
-    // A document whose layout is stale, as that of a display: none iframe is (no rendering update lays it out), is
-    // serialized without what its boxes say: They aren't the boxes its nodes would get.
-    // NB: Whether layout is known to be stale isn't enough here: Writes the host has yet to apply leave it unknown, and
-    //     the read of a layout node applies them, after which it can be known.
-    auto const* box = document().layout_is_up_to_date() ? this->layout_node(read) : nullptr;
-    auto const name = node_name();
-    MUST(object.add("name"sv, name.utf16_view()));
-    MUST(object.add("id"sv, unique_id().value()));
-    bool serialized_content_document = false;
-    if (is_document()) {
-        MUST(object.add("type"sv, "document"));
-    } else if (is_element()) {
-        MUST(object.add("type"sv, "element"));
-
-        auto const* element = static_cast<DOM::Element const*>(this);
-        if (element->namespace_uri().has_value()) {
-            MUST(object.add("namespace"sv, element->namespace_uri()->view()));
-        }
-
-        if (element->has_attributes()) {
-            auto attributes = MUST(object.add_object("attributes"sv));
-            element->for_each_attribute([&attributes](Utf16FlyString const& name, Utf16View value) {
-                MUST(attributes.add(name.view(), value));
-            });
-            MUST(attributes.finish());
-        }
-
-        // DevTools shows the document of a nested navigable in this process whatever its origin, as the only child of its
-        // container: The container's own child nodes are fallback content that isn't rendered.
-        if (element->is_navigable_container()) {
-            auto const* container = static_cast<HTML::NavigableContainer const*>(element);
-            if (auto const* content_document = HTML::content_document_without_origin_check(*container)) {
-                auto children = MUST(object.add_array("children"sv));
-                JsonObjectSerializer<Utf16StringBuilder> content_document_object = MUST(children.add_object());
-                content_document->serialize_tree_as_json(content_document_object);
-                MUST(content_document_object.finish());
-                MUST(children.finish());
-                serialized_content_document = true;
-            }
-        }
-
-        if (box && Painting::has_committed_box(*box)) {
-            MUST(object.add("display"sv, Utf16String::adopt_raw(CSS::ComputedValuesFFI::rust_display_to_string(as<Layout::NodeWithStyle>(*box).style_group<CSS::ComputedValues::BoxValues>().display))));
-            if (Painting::could_be_scrolled_by_wheel_event(*box)) {
-                MUST(object.add("scrollable"sv, true));
-            }
-            if (!Painting::is_visible(*box)) {
-                MUST(object.add("invisible"sv, true));
-            }
-            if (Painting::has_stacking_context(*box)) {
-                MUST(object.add("stackingContext"sv, true));
-            }
-        }
-    } else if (is_text()) {
-        MUST(object.add("type"sv, "text"));
-
-        auto text_node = static_cast<DOM::Text const*>(this);
-        MUST(object.add("text"sv, data_of(*text_node).utf16_view()));
-    } else if (is_comment()) {
-        MUST(object.add("type"sv, "comment"sv));
-        MUST(object.add("data"sv, data_of(static_cast<CharacterData const&>(*this)).utf16_view()));
-    } else if (is_shadow_root()) {
-        MUST(object.add("type"sv, "shadow-root"));
-        MUST(object.add("mode"sv, m_core.flags & RustFFI::NODE_IS_CLOSED_SHADOW_ROOT ? "closed"sv : "open"sv));
-    }
-
-    MUST((object.add("visible"sv, box != nullptr)));
-
-    if (auto const* element = as_if<Element>(this)) {
-        if (!serialized_content_document)
-            element->serialize_children_as_json(read, object);
-    } else if (has_child_nodes()) {
-        auto children = MUST(object.add_array("children"sv));
-        auto add_child = [this, &children](Node const& child) {
-            return serialize_child_as_json(children, child);
-        };
-
-        for_each_child(add_child);
-        MUST(children.finish());
-    }
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-script
 bool Node::is_scripting_enabled() const
 {
@@ -712,42 +313,6 @@ bool Node::is_scripting_disabled() const
 {
     // Scripting is disabled for a node when scripting is not enabled, i.e., when its node document's browsing context is null or when scripting is disabled for its relevant settings object.
     return !document().browsing_context() || HTML::is_scripting_disabled(HTML::relevant_settings_object(*this));
-}
-
-// https://dom.spec.whatwg.org/#concept-tree-preceding
-bool Node::is_before(Node const& other) const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return RustFFI::rust_dom_is_before(this, &other);
-}
-
-// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
-bool Node::is_shadow_including_inclusive_descendant_of(Node const& other) const
-{
-    // A shadow-including inclusive descendant is an object or one of its shadow-including descendants.
-    return RustFFI::rust_dom_is_shadow_including_descendant_of(this, &other, true);
-}
-
-// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
-bool Node::is_shadow_including_inclusive_ancestor_of(Node const& other) const
-{
-    // A shadow-including inclusive ancestor is an object or one of its shadow-including ancestors.
-    return other.is_shadow_including_inclusive_descendant_of(*this);
-}
-
-extern "C" {
-// Defined in Bindings/Rust/src/html/html_insertion.rs.
-bool web_rust_fragment_serializing_algorithm_steps(Node const*, bool require_well_formed, bool outer, FlatPtr* result);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
-Optional<Utf16String> Node::serialize_fragment(HTML::RequireWellFormed require_well_formed, FragmentSerializationMode fragment_serialization_mode) const
-{
-    // NB: Bindings/Rust/src/html/html_insertion.rs runs the steps.
-    FlatPtr markup = 0;
-    if (!web_rust_fragment_serializing_algorithm_steps(this, require_well_formed == HTML::RequireWellFormed::Yes, fragment_serialization_mode == FragmentSerializationMode::Outer, &markup))
-        return {};
-    return Utf16String::adopt_raw(markup);
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
@@ -790,20 +355,6 @@ bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
     return default_namespace == namespace_;
 }
 
-Utf16String Node::debug_description() const
-{
-    Utf16StringBuilder builder;
-    builder.append(node_name().to_ascii_lowercase());
-    if (is_element()) {
-        auto const& element = static_cast<DOM::Element const&>(*this);
-        if (element.id().has_value())
-            builder.appendff("#{}", element.id().value());
-        for (auto const& class_name : element.class_names())
-            builder.appendff(".{}", class_name);
-    }
-    return builder.to_string();
-}
-
 // https://dom.spec.whatwg.org/#concept-node-length
 size_t Node::length() const
 {
@@ -811,61 +362,9 @@ size_t Node::length() const
     return RustFFI::rust_dom_node_length(this);
 }
 
-Layout::Node const* Node::layout_node(Layout::BegunRead const& read) const
-{
-    auto const* layout_node = unsafe_layout_node(read);
-    // Where only the render state knows whether layout is up to date, asking would make every read of a layout node
-    // wait for it, so only layout the host knows is stale is caught here. Each way the host knows it has an assertion
-    // of its own, so that a failure says which one it was.
-    if (layout_node) {
-        auto staleness = document().known_layout_staleness();
-        VERIFY(staleness != KnownLayoutStaleness::FlownStyleUpdate);
-        VERIFY(staleness != KnownLayoutStaleness::NoLayoutNodeArena);
-        VERIFY(staleness != KnownLayoutStaleness::FrameInFlight);
-        VERIFY(staleness != KnownLayoutStaleness::LayoutOutOfDate);
-        VERIFY(staleness != KnownLayoutStaleness::LayoutTreeNeedsBuild);
-        VERIFY(staleness != KnownLayoutStaleness::TopLayerChangePending);
-    }
-    return layout_node;
-}
-
-Layout::Node* Node::layout_node(Layout::BegunRead const& read)
-{
-    return const_cast<Layout::Node*>(static_cast<Node const*>(this)->layout_node(read));
-}
-
-// A node's layout node is the one the arena has bound to its StyleNodeID. The document has no StyleNodeID; it is
-// bound to a viewport. Any other node without one has no layout node, which needs no question to the arena.
-Layout::Node const* Node::unsafe_layout_node(Layout::BegunRead const& read) const
-{
-    auto* arena = m_core.document->layout_node_arena_if_created();
-    if (!arena)
-        return nullptr;
-    return NodeIdentity::of(*this).bound_layout_node(read, *arena);
-}
-
-void Node::set_needs_repaint(InvalidateDisplayList should_invalidate_display_list)
-{
-    // OPTIMIZATION: Keeping the display list produces no box marks. Request the frame
-    //               without sending empty marks to the layout host.
-    if (should_invalidate_display_list == InvalidateDisplayList::No) {
-        auto& document = this->document();
-        if (NodeIdentity::of(*this) && document.layout_node_arena_if_created())
-            document.set_needs_repaint(Badge<Node> {}, should_invalidate_display_list);
-        return;
-    }
-    mark_box(Painting::repaint_marks(should_invalidate_display_list));
-}
-
 void RustFFI::web_dom_run_content_scripts_whose_time_came(Node* document)
 {
     WebExtensions::run_content_scripts_whose_time_came(as<Document>(*document));
-}
-
-GC::Ptr<ShadowRoot> Node::containing_shadow_root()
-{
-    // NB: libweb_rust finds it, see Rust/src/dom/queries.rs.
-    return static_cast<ShadowRoot*>(const_cast<Node*>(RustFFI::rust_dom_containing_shadow_root(this)));
 }
 
 // NB: The callbacks take nodes as GC::Ref<Node> and GC::Ptr<Node>, which libweb_rust passes as pointers.
@@ -916,16 +415,6 @@ public:
             page.client().page_did_change_accessibility_tree();
     }
 
-    static void ensure_rare_data(Node* node)
-    {
-        (void)node->ensure_rare_data();
-    }
-
-    static void style_engine_staged_first_input(Node* document)
-    {
-        static_cast<Document&>(*document).style_computer().style_engine().note_staged_first_input();
-    }
-
     static WebView::Mutation::Type mutation_for_devtools(Node& target, RustFFI::MutationRecordFacts const& facts, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes)
     {
         switch (facts.record_type) {
@@ -944,7 +433,7 @@ public:
                     ids.unchecked_append(node->unique_id());
                 return ids;
             };
-            return WebView::ChildListMutation { ids_of(added_nodes), ids_of(removed_nodes), target.child_count() };
+            return WebView::ChildListMutation { ids_of(added_nodes), ids_of(removed_nodes), target.length() };
         }
         }
         VERIFY_NOT_REACHED();
@@ -976,42 +465,9 @@ public:
         document->document().page().client().page_did_change_theme_color(Color::from_bgra(color));
     }
 
-    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
-    static void set_referrer_policy_from_meta_content(Node* document, size_t raw_content)
+    static void set_referrer_policy(Node* document, u8 policy)
     {
-        auto content = Utf16String::from_raw(raw_content);
-
-        // 4. Let value be the value of element's content attribute, converted to ASCII lowercase.
-        auto value = content.utf16_view();
-
-        // 5. If value is one of the values given in the first column of the following table, then set value to the value given in the second column:
-        ReferrerPolicy::ReferrerPolicy policy;
-        if (value.equals_ignoring_ascii_case(u"never"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::NoReferrer;
-        else if (value.equals_ignoring_ascii_case(u"default"sv))
-            policy = ReferrerPolicy::DEFAULT_REFERRER_POLICY;
-        else if (value.equals_ignoring_ascii_case(u"always"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::UnsafeURL;
-        else if (value.equals_ignoring_ascii_case(u"origin-when-crossorigin"sv))
-            policy = ReferrerPolicy::ReferrerPolicy::OriginWhenCrossOrigin;
-        // 6. If value is a referrer policy, then...
-        else if (auto parsed_policy = ReferrerPolicy::from_string(value); parsed_policy.has_value())
-            policy = *parsed_policy;
-        else
-            return;
-
-        // 6. ...set element's node document's policy container's referrer policy to policy.
-        auto& node_document = as<Document>(*document);
-        node_document.policy_container()->referrer_policy = policy;
-
-        // NB: A process hosting a child navigable reads its container's node document's policy container from the
-        //     container's state.
-        node_document.report_container_state_of_child_navigables();
-    }
-
-    static AbstractRange* create_range(Node* start_node, u32 start_offset, Node* end_node, u32 end_offset)
-    {
-        return Range::create(*start_node, start_offset, *end_node, end_offset).ptr();
+        as<Document>(*document).policy_container()->referrer_policy = static_cast<ReferrerPolicy::ReferrerPolicy>(policy);
     }
 
     static bool scripting_is_disabled(Node* node)
@@ -1043,15 +499,6 @@ public:
         //     its settings object's too. A document without one, e.g. from DOMParser, shares its relevant settings
         //     object with the document that created it, which a policy in its markup must never reach.
         document.policy_container()->csp_list.enforce_policy(policy);
-
-        // NB: A process hosting a child navigable reads its container's node document's policy container from the
-        //     container's state.
-        document.report_container_state_of_child_navigables();
-    }
-
-    static void repaint_images_associated_with_area(Node* area)
-    {
-        HTML::repaint_images_associated_with_area(as<HTML::HTMLElement>(*area));
     }
 
     static bool show_validation_message(Node* control)
@@ -1064,75 +511,6 @@ public:
         return HTML::plan_form_navigation(as<HTML::HTMLFormElement>(*form), *navigation, as<HTML::HTMLElement>(*submitter));
     }
 
-    // The top-level traversable whose currently focused area the focus algorithms compare against.
-    static GC::Ptr<HTML::Navigable> focus_root(Document& document)
-    {
-        if (!document.browsing_context())
-            return nullptr;
-        auto navigable = document.navigable();
-        if (!navigable)
-            return nullptr;
-        return navigable->top_level_traversable();
-    }
-
-    static GC::Ptr<HTML::Navigable> navigable_of_focused_area(Node& focused_area)
-    {
-        if (auto* container = as_if<HTML::NavigableContainer>(focused_area)) {
-            if (auto content_navigable = HTML::content_navigable(*container); content_navigable && !is<HTML::LocalNavigable>(*content_navigable))
-                return content_navigable;
-        }
-        return focused_area.document().navigable();
-    }
-
-    static bool focus_step(Node* node, RustFFI::FocusStep step, Node** result)
-    {
-        *result = nullptr;
-        switch (step) {
-        case RustFFI::FocusStep::CurrentlyFocusedAreaOfFocusRoot:
-            // NB: Without system focus, the area the tab's focused navigable shows: where focus would be with system
-            //     focus. Starting at the focused navigable means a focused area another process took focus from
-            //     doesn't count as focused.
-            if (auto root = focus_root(as<Document>(*node))) {
-                *result = root->page().client().has_focus()
-                    ? root->currently_focused_area().ptr()
-                    : root->focused_area_shown_by_focused_navigable_regardless_of_system_focus().ptr();
-            }
-            return false;
-        case RustFFI::FocusStep::CurrentlyFocusedAreaOfTopLevelTraversable: {
-            auto root = focus_root(as<Document>(*node));
-            if (!root)
-                return false;
-            *result = root->currently_focused_area().ptr();
-            return true;
-        }
-        case RustFFI::FocusStep::PageHasSystemFocus:
-            return node->document().page().client().has_focus();
-        case RustFFI::FocusStep::NavigableHasSystemFocus: {
-            auto navigable = node->navigable();
-            return navigable && navigable->is_focused();
-        }
-        case RustFFI::FocusStep::IsActiveDocumentOfFocusedNavigable: {
-            auto navigable = node->document().page().hosted_focused_navigable();
-            return navigable && navigable->active_document().ptr() == node;
-        }
-        case RustFFI::FocusStep::SetFocusedNavigable:
-            if (auto navigable = navigable_of_focused_area(*node))
-                navigable->page().set_focused_navigable(*navigable);
-            return false;
-        case RustFFI::FocusStep::FocusedAreaBelowLocalRoot: {
-            auto* local_navigable = as_if<HTML::LocalNavigable>(node->navigable().ptr());
-            if (!local_navigable)
-                return false;
-            auto local_root = local_navigable->local_root();
-            if (local_root.ptr() == local_navigable->top_level_traversable().ptr())
-                return false;
-            *result = local_root->currently_focused_area_shown_by_focused_navigable().ptr();
-            return true;
-        }
-        }
-        VERIFY_NOT_REACHED();
-    }
-
     static void focus_action(Node* node, RustFFI::FocusAction action, u8 value)
     {
         static_assert(to_underlying(HTML::FocusTrigger::Click) == to_underlying(RustFFI::FocusTrigger::Click));
@@ -1141,9 +519,6 @@ public:
         static_assert(to_underlying(HTML::FocusTrigger::Other) == to_underlying(RustFFI::FocusTrigger::Other));
 
         switch (action) {
-        case RustFFI::FocusAction::SetFocusChangedDuringOngoingNavigation:
-            HTML::relevant_window(*node).navigation()->set_focus_changed_during_ongoing_navigation(value != 0);
-            return;
         case RustFFI::FocusAction::RequestFocusingStepsForRemoteNavigable: {
             auto& container = as<HTML::NavigableContainer>(*node);
             container.document().page().client().request_focusing_steps_for_remote_navigable(as<HTML::RemoteNavigable>(*HTML::content_navigable(container)), static_cast<HTML::FocusTrigger>(value));
@@ -1161,13 +536,6 @@ public:
         }
         }
         VERIFY_NOT_REACHED();
-    }
-
-    static void request_rendering_update(Node* node)
-    {
-        auto& document = as<Document>(*node);
-        set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
-        document.page().client().request_frame_for(document);
     }
 
     static bool select_step(Node* select, RustFFI::SelectStep step)
@@ -1195,11 +563,6 @@ public:
         return found.has_value() ? static_cast<i64>(*found) : -1;
     }
 
-    static void keyboard_scroll_dom_tree_changed(Node* node)
-    {
-        node->document().page().keyboard_scroll_dom_tree_changed(*node);
-    }
-
     static void document_element_leaves(Node* document)
     {
         if (as<Document>(*document).has_active_view_transition())
@@ -1212,16 +575,11 @@ public:
             return task.id() == HTML::TaskID { task_id };
         });
     }
-
-    static Node* appropriate_template_contents_owner_document(Node* document)
-    {
-        return as<Document>(*document).appropriate_template_contents_owner_document().ptr();
-    }
 };
 
-extern "C" void web_page_client_request_select_dropdown(Node*, ReadonlySpan<RustFFI::SelectPickerItem>, u64 request_id, double* anchor);
+extern "C" void web_page_client_request_select_dropdown(Node*, ReadonlySpan<RustFFI::SelectPickerItem>, CSSPixelRect const& element_rect, i32 item_font_size_raw, u64 request_id, double* anchor);
 
-void web_page_client_request_select_dropdown(Node* node, ReadonlySpan<RustFFI::SelectPickerItem> picker_items, u64 request_id, double* anchor)
+void web_page_client_request_select_dropdown(Node* node, ReadonlySpan<RustFFI::SelectPickerItem> picker_items, CSSPixelRect const& element_rect, i32 item_font_size_raw, u64 request_id, double* anchor)
 {
     auto& element = as<HTML::HTMLElement>(*node);
     Vector<HTML::SelectItem> items;
@@ -1253,7 +611,7 @@ void web_page_client_request_select_dropdown(Node* node, ReadonlySpan<RustFFI::S
         }
     }
 
-    auto rect = element.document().page().request_select_dropdown(element, move(items), request_id);
+    auto rect = element.document().page().request_select_dropdown(element, move(items), element_rect, CSSPixels::from_raw(item_font_size_raw), request_id);
     anchor[0] = rect.x().to_double();
     anchor[1] = rect.y().to_double();
     anchor[2] = rect.width().to_double();
@@ -1265,40 +623,26 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .document_element_leaves = RustDOMHooks::document_element_leaves,
     .throw_not_supported_error = RustDOMHooks::throw_not_supported_error,
     .update_primary_selection = [](Node* document) { as<Document>(*document).page().update_primary_selection(); },
-    .request_frame_for_pending_repaint = [](Node* document) { as<Document>(*document).request_frame_for_pending_repaint(); },
-    .create_range = RustDOMHooks::create_range,
-    .ensure_rare_data = RustDOMHooks::ensure_rare_data,
     .mutation_side_effects = RustDOMHooks::mutation_side_effects,
-    .ensure_attribute_map = [](Node* element) { (void)static_cast<Element&>(*element).attributes(); },
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
-    .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
     .drop_hook_exception = [](RustFFI::HookException* exception) { WebIDL::discard_exception(take_hook_exception(*exception)); },
     .element_steps = {
         .document_title_changed = RustDOMHooks::document_title_changed,
-        .keyboard_scroll_dom_tree_changed = RustDOMHooks::keyboard_scroll_dom_tree_changed,
         .theme_color_changed = RustDOMHooks::theme_color_changed,
-        .set_referrer_policy_from_meta_content = RustDOMHooks::set_referrer_policy_from_meta_content,
+        .set_referrer_policy = RustDOMHooks::set_referrer_policy,
         .enforce_meta_content_security_policy = RustDOMHooks::enforce_meta_content_security_policy,
-        .appropriate_template_contents_owner_document = RustDOMHooks::appropriate_template_contents_owner_document,
         .accessibility_tree_changed = RustDOMHooks::accessibility_tree_changed,
-        .repaint_images_associated_with_area = RustDOMHooks::repaint_images_associated_with_area,
         .format_date_time_parts = HTML::format_date_time_parts,
         .did_focus_web_authentication_field = [](Node* document) { document->document().page().client().page_did_focus_web_authentication_field(document->document().id()); },
         .show_validation_message = RustDOMHooks::show_validation_message,
         .plan_form_navigation = RustDOMHooks::plan_form_navigation,
-        .focus_step = RustDOMHooks::focus_step,
         .focus_action = RustDOMHooks::focus_action,
-        .request_rendering_update = RustDOMHooks::request_rendering_update,
-        .keyboard_scroll_editability_changed = HTML::keyboard_scroll_editability_changed,
         .remove_task = RustDOMHooks::remove_task,
         .main_thread_task_generation = [] { return HTML::main_thread_event_loop().task_generation(); },
         .select_step = RustDOMHooks::select_step,
         .select_type_ahead = RustDOMHooks::select_type_ahead,
         .media_step = HTML::run_media_step,
-        .rendered_text_box = HTML::read_rendered_text_box,
-        .offset_parent_step = HTML::run_offset_parent_step,
         .intersection_observation_facts = IntersectionObserver::intersection_observation_facts,
-        .stays_at_scroll_origin = Element::rust_stays_at_scroll_origin,
         .scripting_is_disabled = RustDOMHooks::scripting_is_disabled,
     },
     .editing = {
@@ -1318,6 +662,7 @@ static struct RustDOMHooksRegistration {
     RustDOMHooksRegistration()
     {
         RustFFI::rust_dom_register_hooks(&s_rust_dom_hooks);
+        register_rust_node_object_hooks();
     }
 } s_rust_dom_hooks_registration;
 

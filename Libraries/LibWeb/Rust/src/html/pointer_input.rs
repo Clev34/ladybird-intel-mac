@@ -13,12 +13,13 @@ use core::ptr::NonNull;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states;
 use crate::css::style::arrival_walk::record_hover;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
+use crate::css::style::sheet_input::host_if_made;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
-use crate::dom::cssom_view::{
-    ContentNavigablePointer, MouseEventGeometry, document_and_host, forced_read, layout_node,
-};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
+use crate::dom::cssom_view::{ContentNavigablePointer, MouseEventGeometry, forced_read, layout_node};
 use crate::dom::document::{self, UpdateLayoutReason};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
@@ -56,7 +57,7 @@ pub fn set_hovered_node(cx: impl OnMainThread, document: &NodeCell, node: Option
     // hovered node of the events stayed.
     let (main_thread, document_node) = main_thread_and_node(cx, document);
     let hovered_node = node.map(|node| NodeRef::from_cell(node, &main_thread));
-    if let Some(host) = document_and_host(&main_thread, document_node) {
+    if let Some(host) = host_if_made(document_node) {
         let target = hovered_node
             .and_then(hovered_element_of)
             .and_then(|element| element.read(&main_thread).core().style_node_id());
@@ -89,7 +90,7 @@ impl NodeOfRow {
             return None;
         }
         // The document has no StyleNodeID; its row is the viewport.
-        if rows.shell_facts(slot)?.kind == NodeKind::Viewport {
+        if rows.row_facts(slot)?.kind == NodeKind::Viewport {
             return Some(Self::Document);
         }
         rows.style_node(slot).map(Self::StyleNode)
@@ -119,7 +120,7 @@ fn event_dispatch_target(
     mut slot: NodeSlotId,
 ) -> Option<(NodeRef, NodeSlotId)> {
     let document = node.document();
-    let host = document_and_host(main_thread, document)?;
+    let host = host_if_made(document)?;
     let rows = host.row_identities(forced_read());
     let mut node_of_row = NodeOfRow::of_node(main_thread, node)?;
     if matches!(
@@ -128,7 +129,7 @@ fn event_dispatch_target(
     ) {
         let generator = rows.style_node(slot)?;
         node_of_row = NodeOfRow::StyleNode(generator);
-        if let Some(generator_row) = rows.bound_row(generator).filter(|&row| rows.shell_facts(row).is_some()) {
+        if let Some(generator_row) = rows.bound_row(generator) {
             slot = generator_row;
         }
     }
@@ -159,7 +160,7 @@ fn event_dispatch_target(
 /// Brings the whole layout of `document` up to date for the events of a pointer, and answers whether the document has the
 /// committed box of its viewport.
 pub fn update_layout(cx: impl OnMainThread, document: &NodeCell) -> bool {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     document::update_layout(
         &mut main_thread,
         document,
@@ -189,7 +190,7 @@ pub fn hit_test(
     position: CssPixelPoint,
     visual_animation_sample_time_ns: Option<i64>,
 ) -> Option<Hit> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let hit = mouse_selection::hit_test(&mut main_thread, document, position, visual_animation_sample_time_ns)?;
     Some(Hit {
         node: hit.node.map(|node| NonNull::from(node.cell())),
@@ -204,8 +205,8 @@ pub fn hit_test(
 /// The element that a tick of the render clock's lane hovered as it took the pointer move with the id `input_event_id`,
 /// if one did.
 pub fn lane_hover_target(cx: impl OnMainThread, document: &NodeCell, input_event_id: u64) -> Option<NonNull<NodeCell>> {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    let target = document_and_host(&main_thread, document)?.lane_hover_target_for(input_event_id)??;
+    let (_, document) = main_thread_and_node(cx, document);
+    let target = host_if_made(document)?.lane_hover_target_for(input_event_id)??;
     node_for_style_node(document, target.raw()).map(|node| NonNull::from(node.cell()))
 }
 
@@ -237,7 +238,7 @@ fn wheel_event_target(
     document: NodeRef,
     slot: NodeSlotId,
 ) -> Option<(NodeRef, NodeSlotId)> {
-    let host = document_and_host(main_thread, document)?;
+    let host = host_if_made(document)?;
     let node = event_dispatch_target_of_paintable(host, slot);
     let node = if node.is_document {
         document
@@ -257,17 +258,13 @@ fn wheel_event_target(
 /// The box of the layout node of `element`, if it has one.
 pub fn box_of_element(cx: impl OnMainThread, element: &NodeCell) -> Option<NodeSlotId> {
     let (main_thread, element) = main_thread_and_node(cx, element);
-    layout_node(
-        &main_thread,
-        document_and_host(&main_thread, element.document())?,
-        element,
-    )
+    layout_node(&main_thread, host_if_made(element.document())?, element)
 }
 
 /// The pseudo-element that generated the box in `slot` of the layout of `document`, as [`box_of_wheel_target`] takes it.
 pub fn generated_for(cx: impl OnMainThread, document: &NodeCell, slot: NodeSlotId) -> u8 {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    document_and_host(&main_thread, document).map_or(0, |host| host.row_identities(forced_read()).generated_for(slot))
+    let (_, document) = main_thread_and_node(cx, document);
+    host_if_made(document).map_or(0, |host| host.row_identities(forced_read()).generated_for(slot))
 }
 
 /// The box that the wheel events of a gesture go on to go to: that of `node`, or of its pseudo-element `generated_for`,
@@ -283,7 +280,7 @@ pub fn box_of_wheel_target(
     if node.document() != document || !node.is_connected() {
         return None;
     }
-    let rows = document_and_host(&main_thread, document)?.row_identities(forced_read());
+    let rows = host_if_made(document)?.row_identities(forced_read());
     let slot = if node == document {
         rows.bound_viewport_row()?
     } else {
@@ -294,7 +291,7 @@ pub fn box_of_wheel_target(
         }
     };
     // A hit on text is a hit on the text's parent, which has the paintable row that events are dispatched from.
-    if rows.shell_facts(slot)?.kind == NodeKind::TextNode {
+    if rows.row_facts(slot)?.kind == NodeKind::TextNode {
         return rows.parent(slot);
     }
     Some(slot)
@@ -302,8 +299,8 @@ pub fn box_of_wheel_target(
 
 /// The box of the viewport of `document`, if it has one.
 pub fn box_of_viewport(cx: impl OnMainThread, document: &NodeCell) -> Option<NodeSlotId> {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    document_and_host(&main_thread, document)?
+    let (_, document) = main_thread_and_node(cx, document);
+    host_if_made(document)?
         .row_identities(forced_read())
         .bound_viewport_row()
 }
@@ -321,7 +318,7 @@ pub fn position_in_content_navigable(
     let (main_thread, document) = main_thread_and_node(cx, document);
     let geometry = MouseEventGeometry::of_document(&main_thread, document);
     // NB: The paint facts of the box have the natural size as of the last frame, which may be older than the layout.
-    let natural_size = document_and_host(&main_thread, document)?
+    let natural_size = host_if_made(document)?
         .row_identities(forced_read())
         .style_node(slot)
         .and_then(|container| node_for_style_node(document, container.raw()))
@@ -333,20 +330,19 @@ pub fn position_in_content_navigable(
 /// Whether the mouse event with the id `input_event_id` is older than the newest pointer move that `document` heard of,
 /// which notes the id of one that is not.
 pub fn mouse_event_is_outdated(cx: impl OnMainThread, document: &NodeCell, input_event_id: u64) -> bool {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    document_and_host(&main_thread, document)
-        .is_some_and(|host| host_mouse_event_is_outdated(host, input_event_id, false))
+    let (_, document) = main_thread_and_node(cx, document);
+    host_if_made(document).is_some_and(|host| host_mouse_event_is_outdated(host, input_event_id, false))
 }
 
 /// The id of the last pointer input that `document` handled, or 0.
 pub fn last_handled_pointer_input_event(cx: impl OnMainThread, document: &NodeCell) -> u64 {
-    let (main_thread, document) = main_thread_and_node(cx, document);
-    document_and_host(&main_thread, document).map_or(0, DocumentHost::last_handled_pointer_input_event)
+    let (_, document) = main_thread_and_node(cx, document);
+    host_if_made(document).map_or(0, DocumentHost::last_handled_pointer_input_event)
 }
 
 /// Focuses what a press of a touch or a pen at `position` lands on, as a press of the primary button of a mouse does.
 pub fn focus_for_press(cx: impl OnMainThread, document: &NodeCell, position: CssPixelPoint) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     mouse_selection::focus_for_press(&mut main_thread, document, position);
 }
 
@@ -392,13 +388,15 @@ pub fn focused_area_of(cx: impl OnMainThread, document: &NodeCell) -> Option<Non
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
 pub fn set_being_activated(cx: impl OnMainThread, element: &NodeCell, active: bool) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
+    flush_deferred_style_change_event(&mut main_thread, element.document());
     element_states::set_being_activated(&mut main_thread, element, active);
 }
 
 /// https://drafts.csswg.org/selectors-4/#useraction-pseudos
 pub fn set_node_and_ancestors_being_activated(cx: impl OnMainThread, node: &NodeCell, active: bool) {
-    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    let (mut main_thread, node) = may_run_script_and_node(cx, node);
+    flush_deferred_style_change_event(&mut main_thread, node.document());
     element_states::set_node_and_ancestors_being_activated(&mut main_thread, Some(node), active);
 }
 
@@ -444,7 +442,7 @@ pub fn run_light_dismiss_activities(
     event_type: LightDismissEventType,
     client: CssPixelPoint,
 ) {
-    let (mut main_thread, target) = main_thread_and_node(cx, target);
+    let (mut main_thread, target) = may_run_script_and_node(cx, target);
     dialog::run_light_dismiss_activities(
         &mut main_thread,
         target,

@@ -27,7 +27,7 @@ use crate::painting::host::FfiCaretPaintKind;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
 use crate::painting::space::{PageRect, PlacedContext};
 use crate::painting::text_fragment::{CaretMatch, caret_match, for_each_unelided_fragment_of_nodes};
-use crate::painting::viewport_mapping::{FfiViewportMapping, ResolvedViewportMapping, ViewportMapping, ViewportSpace};
+use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportMapping, ViewportSpace};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
 use core::cmp::Ordering;
@@ -43,19 +43,6 @@ const SCRIPT_ENTRY: ScriptEntry = ScriptEntry { _private: () };
 /// forced read. Every entry here is called with a live document host, on its document's thread.
 fn read_rows<R>(host: &DocumentHost, read: impl FnOnce(&PaintSource<'_>) -> R) -> R {
     host.read_rows(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY), false, read)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_bounding_client_rect(
-    host: &DocumentHost,
-    layout_node: NodeSlotId,
-    viewport_mapping: FfiViewportMapping<'_>,
-    out: &mut FfiCssPixelRect,
-) {
-    let viewport_mapping = viewport_mapping.resolve();
-    *out = read_rows(host, |arena| {
-        crate::painting::client_rects::bounding_client_rect(arena, layout_node, &viewport_mapping.mapping()).into()
-    });
 }
 
 /// The part of a text node that a range selects, see [`text_range_rects`].
@@ -347,34 +334,6 @@ pub(crate) fn caret_in_layout(
     })
 }
 
-/// Where the viewport of the document that the navigable container in `slot` shows lies, which has `natural_size`.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_content_navigable_rect(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    natural_size: &crate::painting::host::FfiNaturalSize,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = read_rows(host, |arena| {
-        crate::painting::paintable_geometry::content_navigable_rect_or_default(arena, slot, natural_size)
-            .on_page()
-            .into()
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_absolute_rect(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = read_rows(host, |arena| {
-        crate::painting::paintable_geometry::page_rect_or_default(arena, slot)
-            .on_page()
-            .into()
-    });
-}
-
 pub(crate) fn page_padding_box_rect(host: &DocumentHost, slot: NodeSlotId) -> PageRect {
     read_rows(host, |rows| {
         if !rows.paintable_row_is_populated(slot) {
@@ -382,39 +341,6 @@ pub(crate) fn page_padding_box_rect(host: &DocumentHost, slot: NodeSlotId) -> Pa
         }
         crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, slot)
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_absolute_border_box_rect(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = read_rows(host, |arena| {
-        let paintable_rows = arena;
-        if !paintable_rows.paintable_row_is_populated(slot) {
-            return FfiCssPixelRect::default();
-        }
-        crate::painting::paintable_geometry::page_first_fragment_border_box_rect(paintable_rows, slot)
-            .on_page()
-            .into()
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_border_box_rect_of_fragments(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = read_rows(host, |arena| {
-        if !arena.paintable_row_is_populated(slot) {
-            return FfiCssPixelRect::default();
-        }
-        crate::painting::client_rects::border_box_rect_of_fragments(arena, slot)
-            .on_page()
-            .into()
-    });
 }
 
 pub(crate) fn paintable_box_fragment_count(host: &DocumentHost, slot: NodeSlotId) -> usize {
@@ -601,13 +527,8 @@ pub(crate) fn resized_size(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_box_model(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiBoxModelMetrics,
-) {
-    *out = read_rows(host, |arena| {
+pub(crate) fn box_model(host: &DocumentHost, slot: NodeSlotId) -> FfiBoxModelMetrics {
+    read_rows(host, |arena| {
         if !arena.paintable_row_is_populated(slot) {
             return FfiBoxModelMetrics::default();
         }
@@ -618,22 +539,16 @@ pub extern "C" fn layout_script_paintable_box_model(
             border,
             inset: crate::painting::paintable_geometry::committed_inset(arena, slot),
         }
-    });
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_paintable_content_size(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiCssPixelSize,
-) {
-    *out = read_rows(host, |arena| {
-        let paintable_rows = arena;
-        if !paintable_rows.paintable_row_is_populated(slot) {
+pub(crate) fn content_size(host: &DocumentHost, slot: NodeSlotId) -> FfiCssPixelSize {
+    read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
             return FfiCssPixelSize::default();
         }
-        crate::painting::paintable_geometry::unbroken_content_size(paintable_rows, slot)
-    });
+        crate::painting::paintable_geometry::unbroken_content_size(arena, slot)
+    })
 }
 
 /// Answers `read` of the layout arena of `host`'s document, spending the script call's forced read.
@@ -666,14 +581,6 @@ pub(crate) fn rendered_text_with_dom_offsets_of_text_row(
     read_arena(host, |arena| {
         crate::layout::text_queries::rendered_text_with_dom_offsets(arena, primary)
     })
-}
-
-/// The text the rows of the text node whose primary row is `primary` render, as a raw `AK::Utf16String`
-/// representation for which the caller takes one reference. The primary and its fragments must be live text rows with
-/// styled parents, on the document's thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_rendered_text(host: &DocumentHost, primary: NodeSlotId) -> usize {
-    ak::Utf16String::from_utf16(&rendered_text_of_text_row(host, primary)).into_raw()
 }
 
 /// The text the pseudo-element `owner` resolved its generated content to when its box was built.

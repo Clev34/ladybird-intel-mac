@@ -74,6 +74,8 @@ pub enum Timer {
     RemoteLayerAwaitsFrame(u64),
     CanvasesComeToRest,
     CanvasFrameIsDueForCapture,
+    /// WebGL contexts that were used lately are checked for errors that the GPU met after their last calls.
+    CheckOfWebGLContexts,
     UnpaintedVideoSinksAreDueForUpdate,
     /// A still image is decoded that waited to be, or lets go of its pixels.
     StillImagesAreDue,
@@ -247,6 +249,12 @@ impl Host {
     pub fn take_messages_of_web_content(&self, client_id: WebContentClientId) {
         if let Some(web_content) = self.web_content(client_id) {
             web_content.take_arrived();
+        }
+    }
+
+    pub fn stop_taking_messages_of_web_content(&self, client_id: WebContentClientId) {
+        if let Some(web_content) = self.web_content(client_id) {
+            web_content.close();
         }
     }
 

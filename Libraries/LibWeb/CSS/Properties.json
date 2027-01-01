@@ -2481,6 +2481,7 @@
     "inherited": false,
     "initial": "none",
     "multiplicity": "list",
+    "typed-om-multiplicity": "single",
     "requires-computation": "cascaded-value",
     "valid-types": [
       "custom-ident ![none]",
@@ -2496,6 +2497,7 @@
     "inherited": false,
     "initial": "none",
     "multiplicity": "list",
+    "typed-om-multiplicity": "single",
     "requires-computation": "cascaded-value",
     "valid-types": [
       "custom-ident ![none]",
@@ -2511,6 +2513,7 @@
     "inherited": false,
     "initial": "none",
     "multiplicity": "list",
+    "typed-om-multiplicity": "single",
     "requires-computation": "cascaded-value",
     "valid-types": [
       "custom-ident ![none]",
@@ -5025,12 +5028,12 @@
     "style-group": "AnchorValues",
     "animation-type": "discrete",
     "inherited": false,
-    "initial": "anchors-visible",
+    "initial": "anchor-visible",
     "requires-computation": "never",
     "valid-identifiers": [
       "always",
-      "anchors-valid",
-      "anchors-visible",
+      "anchor-valid",
+      "anchor-visible",
       "no-overflow"
     ]
   },
@@ -6248,7 +6251,7 @@
   },
   "text-overflow": {
     "style-group": "BoxValues",
-    "affects-layout": false,
+    "affects-layout": true,
     "animation-type": "discrete",
     "inherited": false,
     "initial": "clip",
@@ -6647,6 +6650,7 @@
     "inherited": false,
     "initial": "none",
     "multiplicity": "list",
+    "typed-om-multiplicity": "single",
     "requires-computation": "never",
     "valid-types": [
       "custom-ident ![none]"

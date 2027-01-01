@@ -36,7 +36,7 @@ use smallvec::SmallVec;
 
 use super::attributes::fly_string_of;
 use super::attributes::release_qualified_name;
-use super::bindings::main_thread_and_node;
+use super::bindings::may_run_script_and_node;
 use super::clone::CloneError;
 use super::clone::Cloning;
 use super::clone::clone_a_node;
@@ -44,9 +44,8 @@ use super::content_blocker;
 use super::cssom_view::document_element;
 use super::cssom_view::forced_read;
 use super::cssom_view::layout_node;
-use super::cssom_view::viewport_and_page_facts;
 use super::cssom_view::viewport_rect;
-use super::document_load_event_delayer::web_dom_document_report_navigable_state_to_remote_container;
+use super::cssom_view::{page_scales, viewport_scroll_offset};
 use super::element::as_element;
 use super::element_core::ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER;
 use super::element_factory::ElementRegistry;
@@ -93,24 +92,30 @@ use crate::css::style::engine_calls::may_have_styles_decided_by_size_containers;
 use crate::css::style::engine_calls::pending_layout_may_change_styles;
 use crate::css::style::input_types::StateFact;
 use crate::css::style::presentational_hints::republish_presentational_hints;
-use crate::css::style::scope_sheets::layout_node_arena_host;
-use crate::css::style::sheet_input::host_of;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
+use crate::css::style::sheet_input::{host_if_made, host_of};
 use crate::css::style::style_computer::style_engine_begin_style_record_view_epoch;
 use crate::css::style::style_computer::style_engine_end_style_record_view_epoch;
 use crate::css::style::style_update::can_keep_style_for_geometry_read;
 use crate::css::style::style_update::drain_flown_style_update;
 use crate::css::style::style_update::update_style;
 use crate::css::style::transaction;
-use crate::dom::range::RangeCell;
+use crate::dom::flown_layout::{
+    hand_svg_root_natural_size_to_container, note_svg_paint_resources_changed, request_wanted_font_faces,
+    take_requested_font_faces,
+};
+use crate::dom::weak_node::{NodeTimer, Repeats};
 use crate::domurl;
 use crate::encoding_detection::get_an_encoding;
 use crate::html::body::body_element;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::document_accessibility;
 use crate::html::document_lifecycle::web_html_run_function;
+use crate::html::event_loop;
 use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_a_global_task;
 use crate::html::form_owner;
+use crate::html::media_presentation::window_is_in_test_mode;
 use crate::html::navigable::LocalNavigableRef;
 use crate::html::navigable::NavigableRef;
 use crate::html::navigable::RawNullableNavigableRef;
@@ -127,10 +132,9 @@ use crate::html::navigable_container::url_matches_about_srcdoc;
 use crate::html::parser::active_parser;
 use crate::html::parser::utf16_view_from_ffi;
 use crate::html::presentational_hints::has_attribute;
-use crate::html::script::web_dom_document_schedule_html_parser_end_check;
 use crate::html::the_end::release_service_worker_jobs;
+use crate::html::the_end::schedule_parser_end_check;
 use crate::layout::CommittedRect;
-use crate::layout::FfiLayoutUpdateInputs;
 use crate::layout::committed_box_rect_holds;
 use crate::layout::committed_box_size_holds;
 use crate::layout::document_host_update_layout_is_running;
@@ -143,13 +147,14 @@ use crate::namespace;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
-use crate::selection::core::selection_range_of;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use crate::stage::OnMainThread;
+use crate::stage::script_calls;
 use crate::svg::referrers;
-use crate::svg::svg_element;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Has the cookie version of `document` follow its URL, which changed from `old_url` to `new_url`.
     fn web_dom_document_url_changed(document: RawNodeRef, old_url: &RustUrl, new_url: &RustUrl);
     fn web_dom_document_create(
@@ -158,16 +163,11 @@ unsafe extern "C" {
         url: &RustUrl,
     ) -> RawNullableNodeRef;
     fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
-    fn web_dom_document_layout_state(document: RawNodeRef, state: &mut DocumentLayoutState);
-    fn web_dom_document_pending_work(document: RawNodeRef, work: &mut DocumentPendingWork);
-    fn web_dom_document_layout_step(document: RawNodeRef, step: DocumentLayoutStep) -> bool;
     fn web_dom_document_node_navigable_changed(
         document: RawNodeRef,
         previous_navigable: RawNullableNavigableRef,
         navigable: RawNullableNavigableRef,
     );
-    /// Returns a Platform::Timer that releases the held parser start of `document`, or null in test mode.
-    fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
     fn web_dom_document_relative_high_resolution_time(document: RawNodeRef, time: f64) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
     fn web_dom_document_device_pixels_per_css_pixel_for_style(document: RawNodeRef) -> f64;
@@ -178,6 +178,10 @@ unsafe extern "C" {
 pub(crate) fn device_pixels_per_css_pixel_for_style(document: NodeRef) -> f64 {
     // SAFETY: The document is live.
     unsafe { web_dom_document_device_pixels_per_css_pixel_for_style(document) }
+}
+
+script_calls! {
+    fn web_dom_document_layout_step(document: RawNodeRef, step: DocumentLayoutStep) -> bool;
 }
 
 /// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
@@ -193,9 +197,15 @@ pub(crate) fn relative_high_resolution_time(document: NodeRef, time: f64) -> f64
 
 /// Lets the event loop observe intersections in the layout in flight of `document`, if any, ahead of what asks about
 /// its boxes, which takes a frame in flight in.
-pub(crate) fn observe_intersections_in_layout_in_flight_of(document: NodeRef) {
+pub(crate) fn observe_intersections_in_layout_in_flight_of(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // SAFETY: The document is live.
-    unsafe { web_dom_document_layout_step(document, DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight) };
+    unsafe {
+        web_dom_document_layout_step(
+            main_thread,
+            document,
+            DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight,
+        )
+    };
 }
 
 pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
@@ -212,7 +222,7 @@ pub(super) fn element_id_changed(
     form_owner::reset_form_owners_after_id_change(main_thread, document);
 
     let new_id = id_of(element);
-    svg_element::note_paint_resources_changed(document);
+    note_svg_paint_resources_changed(main_thread, document);
     if let Some(old_id) = old_id {
         referrers::resource_id_changed(main_thread, document, &old_id);
     }
@@ -229,7 +239,7 @@ pub(super) fn element_with_id_was_added_or_removed(
     form_owner::reset_form_owners_after_id_change(main_thread, document);
 
     if let Some(id) = id_of(element) {
-        svg_element::note_paint_resources_changed(document);
+        note_svg_paint_resources_changed(main_thread, document);
         referrers::resource_id_changed(main_thread, document, &id);
     }
 }
@@ -260,7 +270,7 @@ pub(super) fn subtree_was_moved(
         moved_ids,
     );
     if moved_ids {
-        svg_element::note_paint_resources_changed(document);
+        note_svg_paint_resources_changed(main_thread, document);
         for id in &ids {
             referrers::resource_id_changed(main_thread, document, id);
         }
@@ -332,7 +342,7 @@ fn flatten_element_creation_options(
 ///
 /// Runs script where a custom element definition applies.
 pub(crate) fn create_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     this: NodeRef,
     local_name: BorrowedString,
     options: ElementCreationOptions,
@@ -376,7 +386,7 @@ pub(crate) fn create_element(
 ///
 /// Runs script where a custom element definition applies.
 pub(crate) fn internal_create_element_ns(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     namespace: Option<&ak::Utf16FlyString>,
     qualified_name: &ak::Utf16FlyString,
@@ -432,7 +442,7 @@ pub enum ImportNodeError {
 /// `exception` holds the exception where a step that C++ runs throws. `copies` holds the nodes whose children are cloned,
 /// and their copies.
 pub(crate) fn import_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     this: NodeRef,
     node: NodeRef,
     options: &ImportNodeOptions,
@@ -581,13 +591,6 @@ pub(crate) fn serialized_document_url(document: NodeRef) -> ak::Utf16String {
     ak::Utf16String::from_ascii(document.document_core().url.get().as_str().as_bytes())
 }
 
-/// The range of the selection of `document`, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_selection_range(document: EntryNode<'_>) -> *mut RangeCell {
-    let (_, document) = document.enter();
-    selection_range_of(document).map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
-
 /// The URL of `document`, lent until the document changes it.
 /// https://dom.spec.whatwg.org/#concept-document-url
 #[unsafe(no_mangle)]
@@ -610,15 +613,15 @@ pub(crate) fn create_document(
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-origin
-pub(crate) fn set_document_origin(_: &mut MainThread<'_>, document: NodeRef, origin: Rc<Origin>) {
+pub(crate) fn set_document_origin(main_thread: &mut MayRunScript<'_>, document: NodeRef, origin: Rc<Origin>) {
     document.document_core().origin.set(origin);
-    document_origin_changed(document);
+    document_origin_changed(main_thread, document);
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-origin
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_set_origin(document: EntryNode<'_>, origin: &FfiOrigin) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     // SAFETY: The caller lends the origin for the call.
     let origin = unsafe { origin.to_origin() };
     set_document_origin(&mut main_thread, document, Rc::new(origin));
@@ -691,7 +694,7 @@ pub unsafe extern "C" fn rust_dom_document_internal_ancestor_origin_objects_list
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#set-the-url
-pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, url: Url) {
+pub(crate) fn set_the_url(main_thread: &mut MayRunScript<'_>, document: NodeRef, url: Url) {
     // NB: Link URLs resolve against the document's URL.
     if document.document_core().accessibility_interested() {
         document_accessibility::forget_records(document);
@@ -718,7 +721,7 @@ pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, u
     if content_blocker::has_cosmetic_rules() && old_document_url.serialized_host() != new_document_url.serialized_host()
     {
         content_blocker::forget_style_sheet(document);
-        document_origin_changed(document);
+        document_origin_changed(main_thread, document);
     }
 
     // 2. Respond to base URL changes given document.
@@ -728,7 +731,7 @@ pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, u
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#set-the-url
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_set_the_url(document: EntryNode<'_>, url: &RustUrl) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     // SAFETY: The caller lends the URL for the call.
     let url = unsafe { url.to_url() };
     set_the_url(&mut main_thread, document, url);
@@ -736,7 +739,7 @@ pub extern "C" fn rust_dom_document_set_the_url(document: EntryNode<'_>, url: &R
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#respond-to-base-url-changes
 pub(crate) fn respond_to_base_url_changes(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     old_document_url: &Url,
     old_base_url: &Url,
@@ -785,6 +788,7 @@ pub(crate) fn respond_to_base_url_changes(
                 .as_element()
                 .is_some_and(|element| has_attribute(element, BACKGROUND));
             if has_background && attribute_is_presentational_hint(main_thread, node, BACKGROUND) {
+                flush_deferred_style_change_event(main_thread, node.document());
                 republish_presentational_hints(main_thread, node);
             }
         }
@@ -1042,8 +1046,11 @@ pub extern "C" fn rust_dom_document_is_fully_active(document: EntryNode<'_>) -> 
     is_fully_active(document)
 }
 
+/// The longest that a document waits for the embedder to release its held parser start.
+const PARSER_START_HOLD_CAP_MS: i64 = 1000;
+
 pub(crate) fn set_ready_to_run_scripts_unless_parser_start_is_held(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
 ) {
     let core = document.document_core();
@@ -1053,33 +1060,45 @@ pub(crate) fn set_ready_to_run_scripts_unless_parser_start_is_held(
     }
 
     core.parser_start_hold().set(ParserStartHold::Holding);
-    // SAFETY: The document is live.
-    if let Some(cap) = unsafe { web_dom_document_start_parser_start_hold_cap(document) } {
-        core.parser_start_hold_cap().set(cap);
+    // NB: The embedder releases a held parser start long before this, so this only bounds the wait for one that never
+    //     does. Tests never depend on it.
+    if !window_is_in_test_mode() {
+        core.parser_start_hold_cap.set(NodeTimer::new(
+            document,
+            PARSER_START_HOLD_CAP_MS,
+            Repeats::No,
+            release_held_parser_start,
+        ));
+        core.parser_start_hold_cap.start();
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
-fn set_ready_to_run_scripts(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn set_ready_to_run_scripts(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let core = document.document_core();
     core.set_loading_flag(DocumentLoadingFlag::ReadyToRunScripts, true);
     // The parser starts in a task of its own: This runs while a history step is being applied, and the parser can
     // run script.
     if core.deferred_parser_start().get().is_some() {
-        queue_a_global_task(main_thread, document, TaskSource::Networking, |_, document| {
-            let deferred_parser_start = document.document_core().deferred_parser_start();
-            if let Some(callback) = deferred_parser_start.get() {
-                deferred_parser_start.clear();
-                // SAFETY: The stack keeps the function alive.
-                unsafe { web_html_run_function(callback) };
-            }
-        });
+        queue_a_global_task(
+            main_thread,
+            document,
+            TaskSource::Networking,
+            |main_thread, document| {
+                let deferred_parser_start = document.document_core().deferred_parser_start();
+                if let Some(callback) = deferred_parser_start.get() {
+                    deferred_parser_start.clear();
+                    // SAFETY: The stack keeps the function alive.
+                    unsafe { web_html_run_function(main_thread, callback) };
+                }
+            },
+        );
     }
 }
 
-pub(crate) fn release_held_parser_start(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn release_held_parser_start(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let core = document.document_core();
-    core.parser_start_hold_cap().stop_and_clear();
+    core.parser_start_hold_cap.clear();
     if core.parser_start_hold().replace(ParserStartHold::None) == ParserStartHold::Holding {
         set_ready_to_run_scripts(main_thread, document);
     }
@@ -1087,11 +1106,11 @@ pub(crate) fn release_held_parser_start(main_thread: &mut MainThread<'_>, docume
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_release_held_parser_start(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     release_held_parser_start(&mut main_thread, document);
 }
 
-pub(crate) fn abort_pending_navigation_parser_for_open(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn abort_pending_navigation_parser_for_open(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let core = document.document_core();
     if !core.has_loading_flag(DocumentLoadingFlag::NavigationParserIsPending) {
         return;
@@ -1101,7 +1120,7 @@ pub(crate) fn abort_pending_navigation_parser_for_open(main_thread: &mut MainThr
     core.deferred_parser_start().clear();
     // NB: The parser that the hold kept from starting will not start, so the hold has nothing left to hold.
     release_held_parser_start(main_thread, document);
-    release_service_worker_jobs(document.cell());
+    release_service_worker_jobs(main_thread, document.cell());
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#render-blocked
@@ -1187,10 +1206,31 @@ pub(super) fn remove_render_blocking_element(main_thread: &mut MainThread<'_>, d
     request_rendering_update(document);
 }
 
-/// Has the event loop update the rendering of `document` again.
+/// Has the event loop update the rendering of `document` again. Runs no script, and leaves the tree as it is.
 pub(crate) fn request_rendering_update(document: NodeRef) {
     // SAFETY: The document is live.
     unsafe { web_dom_document_request_rendering_update(document) };
+}
+
+/// Asks for a frame that shows what changed in the painting of `document`. Runs no script, and leaves the tree as it is.
+pub(crate) fn request_frame_for_pending_repaint(document: NodeRef) {
+    let Some(navigable) = node_navigable(document) else {
+        // NB: SVG image documents only have a navigable while being rendered. A resource that finishes
+        //     loading between renders must still invalidate the image's cached rendering and notify its clients.
+        if document.document_core().is_decoded_svg() {
+            request_rendering_update(document);
+        }
+        return;
+    };
+
+    navigable.set_needs_repaint();
+
+    // A local root's frames come from its page, whether it is the traversable or another process hosts its parent.
+    if navigable.local_parent().is_none() {
+        request_rendering_update(document);
+    } else if let Some(container) = navigable.container() {
+        request_frame_for_pending_repaint(container.document());
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
@@ -1203,21 +1243,12 @@ pub(crate) fn set_ready_for_post_load_tasks(document: NodeRef, ready: bool) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_set_ready_for_post_load_tasks(document: EntryNode<'_>, ready: bool) {
-    let (_, document) = document.enter();
-    set_ready_for_post_load_tasks(document, ready);
-}
-
 pub(crate) fn did_change_whether_it_delays_its_container(document: NodeRef) {
     if let Some(navigable) = node_navigable(document) {
-        // SAFETY: The documents are live.
-        unsafe {
-            if let Some(container) = navigable.container() {
-                web_dom_document_schedule_html_parser_end_check(container.document().cell().into());
-            } else {
-                web_dom_document_report_navigable_state_to_remote_container(document);
-            }
+        if let Some(container) = navigable.container() {
+            schedule_parser_end_check(container.document());
+        } else {
+            navigable.report_state_to_remote_container();
         }
     }
 }
@@ -1245,6 +1276,7 @@ pub extern "C" fn rust_dom_document_set_node_navigable(document: EntryNode<'_>, 
             core.navigable_awaiting_activation().set(&main_thread, None);
         }
         invalidate_full_activity();
+        event_loop::documents::node_navigable_changed();
         // SAFETY: The document and the navigables are live.
         unsafe {
             web_dom_document_node_navigable_changed(
@@ -1596,65 +1628,31 @@ impl UpdateLayoutReason {
     }
 }
 
-/// The state of a document that decides, before its host is asked, whether its layout is up to date.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DocumentLayoutState {
-    /// Whether the document reads its layout as a frame in flight left it.
-    pub reads_layout_as_it_flew: bool,
-    pub has_layout_node_arena: bool,
-}
-
-/// The scroll containers that wait to be re-snapped after the next layout update of a document.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DocumentPendingWork {
-    pub needs_scroll_container_resnap: bool,
-    pub may_have_scroll_snap_areas: bool,
-}
-
 /// A step of bringing the style or layout of a document up to date.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentLayoutStep {
     ObserveIntersectionsInLayoutInFlight,
     NoteStyleReadBetweenRenderingUpdates,
-    PrepareElementsForStyleComputation,
     DidDrainStyleUpdateBesideRenderingUpdate,
-    /// Answers whether a read of an element's style wanted any, which may be there by now.
-    RequestFontFacesWantedByStyleRead,
-    RequestWantedFontFaces,
-    /// Answers whether a font face that the last layout update went without may be there by now.
-    TakeRequestedFontFace,
-    HandSvgRootNaturalSizeToContainer,
-    ReSnapScrollContainers,
     FlushPendingDomMutations,
 }
 
-fn layout_state(document: NodeRef) -> DocumentLayoutState {
-    let mut state = DocumentLayoutState::default();
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_layout_state(document, &mut state) };
-    state
-}
-
-fn pending_work(document: NodeRef) -> DocumentPendingWork {
-    let mut work = DocumentPendingWork::default();
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_pending_work(document, &mut work) };
-    work
-}
-
-/// Can allocate. Runs no script.
-pub(crate) fn layout_step(_: &mut MainThread<'_>, document: NodeRef, step: DocumentLayoutStep) -> bool {
+/// Can allocate. Can update style and layout.
+pub(crate) fn layout_step(main_thread: &mut MayRunScript<'_>, document: NodeRef, step: DocumentLayoutStep) -> bool {
     // SAFETY: The document is live, and the call is made on the main thread.
-    unsafe { web_dom_document_layout_step(document, step) }
+    unsafe { web_dom_document_layout_step(main_thread, document, step) }
 }
 
 /// The read of the render state of `document` that a layout read holds, and the host it reads.
 pub(crate) fn begin_layout_read(document: NodeRef) -> (&'static DocumentHost, &'static BegunRead) {
     let host = host_of(document);
     (host, host.begun_read_of_script_call(forced_read()))
+}
+
+/// Whether something needed the render state of `document` already.
+fn has_render_state(document: NodeRef) -> bool {
+    host_if_made(document).is_some_and(DocumentHost::has_made_state)
 }
 
 /// Whether `document` is the active document of its navigable.
@@ -1664,17 +1662,14 @@ pub(crate) fn is_active(document: NodeRef) -> bool {
 }
 
 pub(crate) fn layout_is_up_to_date(document: NodeRef) -> bool {
-    layout_is_up_to_date_in(document, &layout_state(document))
-}
-
-fn layout_is_up_to_date_in(document: NodeRef, state: &DocumentLayoutState) -> bool {
-    if !is_active(document) || state.reads_layout_as_it_flew {
+    if !is_active(document) || document.document_core().reads_layout_as_it_flew.get() {
         return true;
     }
     // Style that flew is pending until a read of the document drains it: a read of a document it embeds asks here, and
-    // lays the document out to drain it. Without an arena there is no layout root either, so there is a tree to build.
+    // lays the document out to drain it. Without render state there is no layout root either, so there is a tree to
+    // build.
     if document.document_core().has_flown_style_update()
-        || !state.has_layout_node_arena
+        || !has_render_state(document)
         || has_pending_top_layer_changes(document)
     {
         return false;
@@ -1689,8 +1684,8 @@ pub enum KnownLayoutStaleness {
     NoneKnown,
     /// A style update computed off the main thread isn't applied yet.
     FlownStyleUpdate,
-    /// The document has no layout node arena, so no layout tree either.
-    NoLayoutNodeArena,
+    /// Nothing needed the render state of the document yet, so it has no layout tree either.
+    NoRenderState,
     /// A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
     FrameInFlight,
     /// The render state's layout is out of date.
@@ -1702,15 +1697,14 @@ pub enum KnownLayoutStaleness {
 }
 
 pub(crate) fn known_layout_staleness(document: NodeRef) -> KnownLayoutStaleness {
-    let state = layout_state(document);
-    if !is_active(document) || state.reads_layout_as_it_flew {
+    if !is_active(document) || document.document_core().reads_layout_as_it_flew.get() {
         return KnownLayoutStaleness::NoneKnown;
     }
     if document.document_core().has_flown_style_update() {
         return KnownLayoutStaleness::FlownStyleUpdate;
     }
-    if !state.has_layout_node_arena {
-        return KnownLayoutStaleness::NoLayoutNodeArena;
+    if !has_render_state(document) {
+        return KnownLayoutStaleness::NoRenderState;
     }
     let staleness = known_layout_staleness_of_host(host_of(document));
     // NB: Joining or leaving the top layer rebuilds the element's box. The layout tree gets its marks after
@@ -1728,7 +1722,7 @@ pub(crate) fn layout_is_known_stale(document: NodeRef) -> bool {
 
 /// Whether a layout update of `document` is running.
 pub(crate) fn is_running_update_layout(document: NodeRef) -> bool {
-    layout_node_arena_host(document, false).is_some_and(|host| document_host_update_layout_is_running(host))
+    host_if_made(document).is_some_and(document_host_update_layout_is_running)
 }
 
 /// Each thing that can stand between what script wrote and the committed layout, or that makes it unsafe for a geometry
@@ -1741,8 +1735,6 @@ enum GeometryReadConcern {
     FirstStyleUpdate,
     /// A style update computed off the main thread isn't applied yet.
     FlownStyleUpdate,
-    /// The document has no layout node arena, so no layout tree either.
-    NoLayoutNodeArena,
     /// A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
     FrameInFlight,
     /// The document reads its layout as a frame in flight left it.
@@ -1804,7 +1796,6 @@ impl GeometryReadConcern {
         match self {
             Self::FirstStyleUpdate
             | Self::FlownStyleUpdate
-            | Self::NoLayoutNodeArena
             | Self::FrameInFlight
             | Self::SizeContainerEvaluation
             | Self::TopLayerMembershipChange
@@ -1874,28 +1865,21 @@ impl GeometryReadConcerns {
 }
 
 /// The work `document` has pending, without that of the documents that embed it.
-fn pending_work_concerns(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    work: &DocumentPendingWork,
-) -> GeometryReadConcerns {
+fn pending_work_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
     use GeometryReadConcern as Concern;
     let core = document.document_core();
     let (host, read) = begin_layout_read(document);
-    let state = layout_state(document);
     let mut concerns = GeometryReadConcerns::default();
     concerns.note(!core.has_completed_style_update(), Concern::FirstStyleUpdate);
-    concerns.note(state.reads_layout_as_it_flew, Concern::ReadsLayoutAsItFlew);
+    concerns.note(core.reads_layout_as_it_flew.get(), Concern::ReadsLayoutAsItFlew);
     // OPTIMIZATION: Once layout is stale, only the cases the host knows about need distinct concerns.
     //               All other reasons the render state could give us count as layout work.
     if core.has_flown_style_update() {
         concerns.note(true, Concern::FlownStyleUpdate);
-    } else if !layout_is_up_to_date_in(document, &state) {
+    } else if !layout_is_up_to_date(document) {
         concerns.note(
             true,
-            if !state.has_layout_node_arena {
-                Concern::NoLayoutNodeArena
-            } else if host.layout_waits_for_no_frame().is_none() {
+            if host.layout_waits_for_no_frame().is_none() {
                 Concern::FrameInFlight
             } else {
                 Concern::LayoutWork
@@ -1921,7 +1905,7 @@ fn pending_work_concerns(
     // NB: A re-snap is scheduled after every layout change, but only one with snap areas to re-snap can move a scroll
     //     offset.
     concerns.note(
-        work.needs_scroll_container_resnap && work.may_have_scroll_snap_areas,
+        core.needs_scroll_container_resnap.get() && core.may_have_scroll_snap_areas.get(),
         Concern::ScrollContainerResnap,
     );
     concerns
@@ -1929,8 +1913,7 @@ fn pending_work_concerns(
 
 /// Everything that may stop a geometry read of `document` from answering without the pending work.
 fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
-    let work = pending_work(document);
-    let mut concerns = pending_work_concerns(main_thread, document, &work);
+    let mut concerns = pending_work_concerns(main_thread, document);
     // OPTIMIZATION: Where the concerns so far stop every path already, the rest adds nothing.
     if concerns.stop_every_read() {
         return concerns;
@@ -1942,9 +1925,7 @@ fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -
         .map(NodeRef::document)
         .filter(|&embedding_document| embedding_document != embedded_document)
     {
-        if pending_work_concerns(main_thread, embedding_document, &pending_work(embedding_document))
-            .stop_read(GeometryReadPath::EmbedReadDocument)
-        {
+        if pending_work_concerns(main_thread, embedding_document).stop_read(GeometryReadPath::EmbedReadDocument) {
             concerns.note(true, GeometryReadConcern::EmbeddingDocument);
             break;
         }
@@ -1989,7 +1970,7 @@ fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -
         GeometryReadConcern::StylesDecidedBySizeContainers,
     );
     // NB: The viewport takes its snap type from the style of the document element.
-    let viewport_snaps = work.may_have_scroll_snap_areas
+    let viewport_snaps = document.document_core().may_have_scroll_snap_areas.get()
         && document_element
             .and_then(|element| as_element(main_thread, element).installed_style())
             .is_some_and(|style| {
@@ -2002,7 +1983,7 @@ fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -
 /// Whether a geometry read with `concerns` finds layout up to date, with only style input pending that cannot move
 /// layout. The read then leaves that input to the next style update.
 fn settle_geometry_read_by_deferring_pending_style(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     concerns: GeometryReadConcerns,
 ) -> bool {
@@ -2042,12 +2023,12 @@ enum LayoutForGeometryRead {
 
 /// Has the layout of `document` find the position options that fit where a scroll put their anchors.
 fn relayout_position_options_after_scroll(document: NodeRef) {
-    if let Some(host) = layout_node_arena_host(document, false) {
+    if let Some(host) = host_if_made(document) {
         layout_changes::relayout_position_options_after_scroll(host);
     }
 }
 
-fn layout_for_geometry_read(main_thread: &mut MainThread<'_>, element: NodeRef) -> LayoutForGeometryRead {
+fn layout_for_geometry_read(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> LayoutForGeometryRead {
     use DocumentLayoutStep as Step;
     let document = element.document();
     layout_step(main_thread, document, Step::ObserveIntersectionsInLayoutInFlight);
@@ -2132,7 +2113,7 @@ fn elements_box_is_laid_out_in(main_thread: &MainThread<'_>, element: NodeRef) -
 /// brought up to date for the read as update_layout_if_needed_for_node() does for `reason`. It makes no layout node, so
 /// a read leaves the layout nodes as they were.
 fn committed_box_of_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     reason: UpdateLayoutReason,
 ) -> Option<(NodeSlotId, ElementsBoxIsLaidOutIn)> {
@@ -2153,7 +2134,7 @@ fn committed_box_of_element(
             //     caller asks for checks that it is still the box of the element.
             if let Some(elements) = elements_box_is_laid_out_in(main_thread, element)
                 && !pending_tree_build_may_reconcile_stale_list_above(main_thread, document, &elements.inherited_from)
-                && let Some(host) = layout_node_arena_host(document, false)
+                && let Some(host) = host_if_made(document)
                 && let Some(slot) = layout_node(main_thread, host, element)
                 && render_state_has_paintable_row(host, slot)
             {
@@ -2173,7 +2154,7 @@ fn committed_box_of_element(
 //               committed layout answers a read of the size, and the pending layout waits for the next rendering
 //               update.
 pub(super) fn box_whose_committed_size_answers_read(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     reason: UpdateLayoutReason,
 ) -> Option<NodeSlotId> {
@@ -2208,7 +2189,7 @@ pub(super) fn box_whose_committed_size_answers_read(
 //               layout answers a read of the client rects of an element where its border box holds with its place, the
 //               viewport keeps its scroll offset, and no other box transforms or scrolls it.
 pub(super) fn box_whose_committed_rect_answers_read(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
 ) -> Option<(NodeSlotId, CssPixelPoint)> {
     let reason = UpdateLayoutReason::ElementGetClientRects;
@@ -2230,7 +2211,7 @@ pub(super) fn box_whose_committed_rect_answers_read(
             // NB: The committed rect is the place of the box in the document. A scrolled viewport shows it moved by the
             //     offset, which the usual mapping snaps to device pixels. So the offset has to be a whole number of
             //     those.
-            let device_pixels_per_css_pixel = viewport_and_page_facts(document).device_pixels_per_css_pixel;
+            let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel;
             let offset_in_device_pixels = viewport_scroll_offset.y.to_double() * device_pixels_per_css_pixel;
             if offset_in_device_pixels == offset_in_device_pixels.floor() {
                 return Some((slot, viewport_scroll_offset));
@@ -2247,7 +2228,7 @@ pub(super) fn box_whose_committed_rect_answers_read(
 ///
 /// Can allocate and run layout. Runs no script, and leaves the tree as it is.
 pub(crate) fn update_layout_if_needed_for_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     reason: UpdateLayoutReason,
 ) {
@@ -2260,7 +2241,7 @@ pub(crate) fn update_layout_if_needed_for_node(
     }
 }
 
-fn bring_layout_up_to_date_for_node(main_thread: &mut MainThread<'_>, node: NodeRef, reason: UpdateLayoutReason) {
+fn bring_layout_up_to_date_for_node(main_thread: &mut MayRunScript<'_>, node: NodeRef, reason: UpdateLayoutReason) {
     use DocumentLayoutStep as Step;
     let document = node.document();
     layout_step(main_thread, document, Step::ObserveIntersectionsInLayoutInFlight);
@@ -2296,12 +2277,12 @@ fn bring_layout_up_to_date_for_node(main_thread: &mut MainThread<'_>, node: Node
 /// have no layout that is up to date because of that, so that the read for `reason` finds their layout. Layout is up to
 /// date otherwise.
 pub(crate) fn lay_out_skipped_contents_for_read(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     nodes: impl IntoIterator<Item = NodeRef>,
     reason: UpdateLayoutReason,
 ) {
-    let Some(host) = layout_node_arena_host(document, false) else {
+    let Some(host) = host_if_made(document) else {
         return;
     };
     if host.known_arena_facts().is_some_and(|facts| !facts.may_skip_contents) {
@@ -2339,7 +2320,7 @@ pub(crate) fn lay_out_skipped_contents_for_read(
 /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
 /// Has the next layout of `document` discard what scripts had laid out in skipped contents, which must not show.
 fn discard_layout_of_skipped_contents(document: NodeRef) {
-    if let Some(host) = layout_node_arena_host(document, false) {
+    if let Some(host) = host_if_made(document) {
         crate::layout::layout_changes::discard_layout_of_skipped_contents(host);
     }
 }
@@ -2362,12 +2343,12 @@ enum ThrottledAnimationSamplingScope {
 /// Brings the whole layout of `document` up to date.
 ///
 /// Can allocate. Runs no script, and leaves the tree as it is.
-pub(crate) fn update_layout(main_thread: &mut MainThread<'_>, document: NodeRef, reason: UpdateLayoutReason) {
+pub(crate) fn update_layout(main_thread: &mut MayRunScript<'_>, document: NodeRef, reason: UpdateLayoutReason) {
     update_layout_sampling(main_thread, document, reason, ThrottledAnimationSamplingScope::Document);
 }
 
 fn update_layout_sampling(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     reason: UpdateLayoutReason,
     animation_sampling_scope: ThrottledAnimationSamplingScope,
@@ -2376,7 +2357,7 @@ fn update_layout_sampling(
     //     writes made since are set aside behind the ones made meanwhile. A style update now would submit the style
     //     inputs recorded since ahead of the writes they go with, such as an inline style's declarations, and settle
     //     the elements over what those writes replace. What was written since is the next layout update's.
-    if layout_state(document).reads_layout_as_it_flew {
+    if document.document_core().reads_layout_as_it_flew.get() {
         return;
     }
 
@@ -2396,11 +2377,9 @@ fn update_layout_sampling(
     // the read goes on. Likewise, a web face a layout reached is requested once the update is over, and the update
     // runs again in case the face is already there. Only an update that builds another such box or reaches a face no
     // update reached before can leave one behind again, so this settles.
-    let update_style_and_layout = |main_thread: &mut MainThread<'_>| {
+    let update_style_and_layout = |main_thread: &mut MayRunScript<'_>| {
         update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
-        while document.document_core().owed_image_arrived.take()
-            || layout_step(main_thread, document, DocumentLayoutStep::TakeRequestedFontFace)
-        {
+        while document.document_core().owed_image_arrived.take() || take_requested_font_faces(document) {
             update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
         }
     };
@@ -2420,7 +2399,7 @@ fn update_layout_sampling(
 }
 
 fn update_style_and_layout_once(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     reason: UpdateLayoutReason,
     animation_sampling_scope: ThrottledAnimationSamplingScope,
@@ -2441,43 +2420,55 @@ fn update_style_and_layout_once(
     // The stabilization epoch defers microtask checkpoints. It ends after the re-snap below, so that a checkpoint that
     // a re-snap's scroll reaches doesn't run script while the update is still going, which could leave its caller
     // reading layout that the script made stale.
-    begin_style_stabilization_epoch(document);
+    begin_style_stabilization_epoch(main_thread, document);
 
-    let host = layout_node_arena_host(document, true).expect("the document makes its layout arena");
+    let host = host_of(document);
 
     // Keep shared style records alive across both style and layout, so temporary views
     // during layout tree construction and layout do not need individual record pins.
     style_engine_begin_style_record_view_epoch(host);
 
     run_layout_update(
-        &mut main_thread.with_host(host),
+        main_thread,
         host,
         begin_layout_read(document).1,
-        &FfiLayoutUpdateInputs {
-            reason_is_inspect_devtools_layout_data: reason == UpdateLayoutReason::InspectDevToolsLayoutData,
-            is_template_contents_document: document.document_core().created_for_appropriate_template_contents(),
-        },
+        reason == UpdateLayoutReason::InspectDevToolsLayoutData,
     );
     // A pass that reached a web face still waiting on its load cannot start the fetch itself: the fetch, the
     // font-display timer and the load-event delayer are all document state. It leaves the face's number behind instead,
     // and the request happens here, once the pass has ended and in the same rendering update. A face that resolves as it
     // is requested, as a local() one does, changes the fonts the pass picked.
-    layout_step(main_thread, document, Step::RequestWantedFontFaces);
+    request_wanted_font_faces(main_thread, host);
 
-    layout_step(main_thread, document, Step::HandSvgRootNaturalSizeToContainer);
+    hand_svg_root_natural_size_to_container(main_thread, document);
 
     style_engine_end_style_record_view_epoch(host);
-    if pending_work(document).needs_scroll_container_resnap && is_active(document) {
-        layout_step(main_thread, document, Step::ReSnapScrollContainers);
+    if document.document_core().needs_scroll_container_resnap.get() && is_active(document) {
+        (super::scroll_hooks::hooks().re_snap_scroll_containers.get(main_thread))(document.cell());
     }
     layout_step(main_thread, document, Step::FlushPendingDomMutations);
-    end_style_stabilization_epoch(document);
+    end_style_stabilization_epoch(main_thread, document);
+}
+
+/// [`request_rendering_update`], for the bindings.
+pub fn request_rendering_update_of(cx: impl OnMainThread, document: &NodeCell) {
+    request_rendering_update(super::bindings::node(cx, document));
+}
+
+/// Brings the animated styles that were left behind `target`, which an IntersectionObserver begins to observe, up to
+/// date, and has the event loop update the rendering of the observer's document, if it has one.
+pub fn did_begin_to_observe_intersections(cx: impl OnMainThread, document: Option<&NodeCell>, target: &NodeCell) {
+    let (mut main_thread, target) = may_run_script_and_node(cx, target);
+    flush_throttled_animation_style_update_for_node(&mut main_thread, target);
+    if let Some(document) = document {
+        request_rendering_update(NodeRef::from_cell(document, &main_thread));
+    }
 }
 
 /// Brings the layout of `document` up to date for a read of its font face set, unless a layout update that is running
 /// is to be left to it where `skip_if_running`.
 pub fn update_layout_for_fonts(cx: impl OnMainThread, document: &NodeCell, skip_if_running: bool) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     if !skip_if_running || !is_running_update_layout(document) {
         update_layout(&mut main_thread, document, UpdateLayoutReason::FontFaceSetReady);
     }
@@ -2485,11 +2476,11 @@ pub fn update_layout_for_fonts(cx: impl OnMainThread, document: &NodeCell, skip_
 
 /// Lays out the containers of the navigable of `document`, which give its viewport its size.
 pub fn update_layout_that_sizes_viewport(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     update_layout_that_sizes_viewport_of(&mut main_thread, document);
 }
 
-pub(crate) fn update_layout_that_sizes_viewport_of(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn update_layout_that_sizes_viewport_of(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     with_rooted_nodes(main_thread, |main_thread, containers| {
         let mut navigable = node_navigable(document);
         while let Some(container) = navigable.and_then(|navigable| navigable.container()) {
@@ -2508,14 +2499,13 @@ pub(crate) fn update_layout_that_sizes_viewport_of(main_thread: &mut MainThread<
 
 /// Lays out what a read of the scroll offset of the viewport of `document` depends on.
 pub fn update_layout_for_viewport_scroll_offset(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     update_layout_for_viewport_scroll_offset_of(&mut main_thread, document);
 }
 
-pub(crate) fn update_layout_for_viewport_scroll_offset_of(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn update_layout_for_viewport_scroll_offset_of(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     // OPTIMIZATION: Layout only ever clamps the offset, so a viewport that is not scrolled stays so.
-    let facts = viewport_and_page_facts(document);
-    if (facts.viewport_x == 0 && facts.viewport_y == 0) || is_running_update_layout(document) {
+    if viewport_scroll_offset(document).is_zero() || is_running_update_layout(document) {
         return;
     }
     update_layout_that_sizes_viewport_of(main_thread, document);
@@ -2536,12 +2526,6 @@ pub extern "C" fn rust_dom_document_known_layout_staleness(document: EntryNode<'
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_update_layout(document: EntryNode<'_>, reason: UpdateLayoutReason) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     update_layout(&mut main_thread, document, reason);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_update_layout_if_needed_for_node(node: EntryNode<'_>, reason: UpdateLayoutReason) {
-    let (mut main_thread, node) = node.enter();
-    update_layout_if_needed_for_node(&mut main_thread, node, reason);
 }

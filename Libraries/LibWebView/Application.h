@@ -256,6 +256,8 @@ public:
     void when_extension_popup_state_changes_for_testing(ViewImplementation const& owner_view, String state, Function<void(String)>);
     void extension_popup_state_may_have_changed(u64 owner_view_id);
     void view_will_be_destroyed(u64 view_id);
+    // The views of closed tabs whose documents are still being unloaded.
+    Vector<NonnullOwnPtr<ViewImplementation>>& views_being_unloaded() { return m_views_being_unloaded; }
     JsonValue const& site_compatibility_data() const { return m_site_compatibility_data; }
     bool blocks_pop_ups() const { return m_blocks_pop_ups; }
     ErrorOr<void> reload_site_compatibility_data();
@@ -412,17 +414,12 @@ public:
     ErrorOr<Core::GeolocationProvider::WatchId, Core::GeolocationError> start_watching_geolocation_position(Core::GeolocationProvider::SuccessCallback on_success, Core::GeolocationProvider::ErrorCallback on_error);
     void stop_watching_geolocation_position(Core::GeolocationProvider::WatchId);
 
-    TabProcesses tab_processes() const;
     bool tabs_may_share_processes() const;
     ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
+    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_navigable_in_new_process(CanonicalNavigable&, Web::HTML::SessionHistoryEntryDescriptor current_entry, IsPrivate);
     Optional<CanonicalTraversable&> create_traversable_for_extension_popup(ViewImplementation const& owner_view, StringView extension_id);
-    struct ChildFrameWebContentProcess {
-        NonnullRefPtr<WebContentClient> client;
-        Web::PageId page_id { 0 };
-    };
     // For what may share a process with no page. It ends once nothing keeps it.
     ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(BrowsingSession&);
-    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
 
     MediaSessionCoordinator& media_session_coordinator() { return m_media_session_coordinator; }
     virtual OwnPtr<MediaSessionPlatformBackend> create_media_session_platform_backend();
@@ -449,6 +446,8 @@ public:
 
     Web::CompositorContextId allocate_compositor_context_id();
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
+    // For a process whose connection ended while the Compositor lives on.
+    void reconnect_after_compositor_connection_loss(WebContentClient&);
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
     bool connect_video_presentation_to_compositor(WebContentClient&, IPC::ChannelEnd<VideoPresentationClientEndpoint> compositor_end);
@@ -608,6 +607,8 @@ public:
     FileDownloader& file_downloader() { return m_file_downloader; }
 
     void apply_view_options(Badge<ViewImplementation>, WebContentPage&);
+    PageOptions page_options() const;
+    void send_page_options(WebContentPage&);
 
     ErrorOr<void> toggle_devtools_enabled();
     ErrorOr<void> launch_devtools_client();
@@ -617,6 +618,7 @@ public:
 
     // A page's process can't always find out the time zone of the system from inside its sandbox.
     void send_system_time_zone_to(WebContentClient&);
+    void send_content_blockers(WebContentClient&);
     void system_time_zone_did_change();
 
     // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
@@ -723,12 +725,15 @@ private:
     void recover_compositor_process();
     void relaunch_compositor_process_after_failure();
     void relaunch_compositor_process(bool counts_as_crash);
+    bool reconnect_to_compositor(Vector<NonnullRefPtr<WebContentClient>>);
+    void end_process_that_cannot_show_anything(WebContentClient&);
+    void discard_input_events_routed_through_lost_compositor(WebContentClient&);
     ErrorOr<void> launch_request_server();
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
     ErrorOr<void> install_content_blocker_rules_in_ui_process(IPC::File const* compiled_rules_file, u64 compiled_rules_size);
-    void send_content_blockers(WebContentClient&);
+    void update_page_options();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -1060,6 +1065,7 @@ private:
     };
     CompositorRecoveryState m_compositor_recovery_state { CompositorRecoveryState::Idle };
 
+    Vector<NonnullOwnPtr<ViewImplementation>> m_views_being_unloaded;
     RefPtr<WebContentClient> m_spare_web_content_process;
     // Every WebContent client, from its launch until its process exits. A page keeps no hold on its client.
     HashTable<NonnullRefPtr<WebContentClient>> m_web_content_clients;

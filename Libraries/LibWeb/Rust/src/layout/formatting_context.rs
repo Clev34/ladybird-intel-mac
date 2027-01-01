@@ -2876,6 +2876,10 @@ pub(crate) fn size_containment_content_block_size(facts: &NodeFacts<'_>) -> Opti
     if let Some(explicit_block_size) = facts.explicit_intrinsic_inner_height() {
         return Some(explicit_block_size);
     }
+    // NB: The rows that the display size of a list box asks for are no content of it.
+    if let Some(rows_height) = facts.list_box_rows_height() {
+        return Some(rows_height);
+    }
     Some(if facts.is_select_box() {
         // NB: A select with no options still shows its empty label, which is one line high.
         style.line_height()
@@ -4277,7 +4281,7 @@ pub(crate) fn percentage_block_insets_have_definite_basis_in(
 /// Lays the document out from its viewport over the arena and layout scratch of `state`:
 /// propagates the root and body styles the viewport takes over, syncs enrolled content, then
 /// computes and commits fragments. Answers what committing them owes the host; what the
-/// propagated styles owe the shells goes into `work`.
+/// propagated styles owe the host goes into `work`.
 pub(crate) fn lay_out_root(
     state: &mut super::ArenaHandle,
     work: &super::tree_mutation::OwedHostWork,
@@ -4855,7 +4859,7 @@ mod baseline_tests {
         });
         arena
             .free_subtree(parent)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 }
 

@@ -20,7 +20,6 @@
 #include <LibIPC/Transport.h>
 #include <LibRequests/Request.h>
 #include <LibURL/Parser.h>
-#include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/Error.h>
@@ -69,6 +68,7 @@
 #include <LibWebView/WebContentTestClient.h>
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebUI.h>
+#include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
 #include <RustFFI.h>
 
@@ -113,74 +113,6 @@ void WebContentClient::close_worker_agent(Web::PageId page_id, Web::HTML::Worker
     // NB: A page's workers are closed as its documents are destroyed, which happens after the tab's page has closed.
     if (may_act_for_page(page_id))
         WorkerAgentManager::the().close_worker_agent(*this, agent_id, owner_token);
-}
-
-void WebContentClient::note_hosted_document(CanonicalDocument const& document)
-{
-    // NB: An about:blank document starts out empty, and its origin is that of a document the process already hosts or
-    //     an opaque one that nothing else can script.
-    if (m_has_hosted_more_than_tabs_of_one_origin || Web::HTML::url_matches_about_blank(document.creation_url()))
-        return;
-
-    auto const& origin = document.origin();
-    if (document.may_share_a_process_with_tabs_of_its_origin()) {
-        if (!m_origin_of_hosted_tabs.has_value()) {
-            m_origin_of_hosted_tabs = origin;
-            m_hosted_tabs_are_origin_keyed = document.relevant_global_object().agent().agent_cluster_is_origin_keyed();
-        }
-        if (has_hosted_only_tabs_of_the_site_of(document)) {
-            if (origin != *m_origin_of_hosted_tabs)
-                m_has_hosted_tabs_of_more_than_one_origin_of_a_site = true;
-            return;
-        }
-    } else if (!document.is_top_level() && m_origin_of_hosted_tabs.has_value()) {
-        // NB: A data: URL iframe is hosted in the process of the document that made it, and holds only what that
-        //     document already had.
-        if (origin.is_opaque()) {
-            if (document.creation_url().scheme() == "data"sv)
-                return;
-        } else if (m_hosted_tabs_are_origin_keyed ? origin.is_same_origin(*m_origin_of_hosted_tabs) : origin.is_same_site(*m_origin_of_hosted_tabs)) {
-            return;
-        }
-    }
-
-    m_has_hosted_more_than_tabs_of_one_origin = true;
-    m_origin_of_hosted_tabs.clear();
-}
-
-static bool tabs_of_a_site_share_processes()
-{
-    return Application::the().tab_processes() == TabProcesses::PerSite;
-}
-
-bool WebContentClient::has_hosted_only_tabs_like(CanonicalDocument const& document) const
-{
-    if (tabs_of_a_site_share_processes())
-        return has_hosted_only_tabs_of_the_site_of(document);
-    return !m_has_hosted_tabs_of_more_than_one_origin_of_a_site && m_origin_of_hosted_tabs == document.origin()
-        && m_hosted_tabs_are_origin_keyed == document.relevant_global_object().agent().agent_cluster_is_origin_keyed();
-}
-
-bool WebContentClient::has_hosted_documents_unlike(CanonicalDocument const& document) const
-{
-    if (m_has_hosted_more_than_tabs_of_one_origin)
-        return true;
-    // NB: The user may want no tabs to share a process, which makes every other tab unlike the tabs of a process.
-    if (Application::the().tab_processes() == TabProcesses::PerTab)
-        return m_origin_of_hosted_tabs.has_value();
-    if (tabs_of_a_site_share_processes())
-        return m_origin_of_hosted_tabs.has_value() && !has_hosted_only_tabs_of_the_site_of(document);
-    return m_origin_of_hosted_tabs.has_value() && !has_hosted_only_tabs_like(document);
-}
-
-// NB: An origin-keyed tab keeps apart from the other origins of its site, so its site is just its origin.
-bool WebContentClient::has_hosted_only_tabs_of_the_site_of(CanonicalDocument const& document) const
-{
-    if (!m_origin_of_hosted_tabs.has_value() || m_hosted_tabs_are_origin_keyed != document.relevant_global_object().agent().agent_cluster_is_origin_keyed())
-        return false;
-    if (m_hosted_tabs_are_origin_keyed)
-        return *m_origin_of_hosted_tabs == document.origin();
-    return m_origin_of_hosted_tabs->is_same_site(document.origin());
 }
 
 bool WebContentClient::hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const& storage_key)
@@ -329,53 +261,168 @@ Optional<WebContentClient&> WebContentClient::client_for_compositor_context_id(W
     return client;
 }
 
-void WebContentClient::set_hosted_extension_uuid(String uuid)
+bool WebContentClient::can_host(CanonicalDocument const& document, ProcessUse process_use) const
 {
-    // NB: A process acts for one extension at most, for as long as it lives, and never for one it hosts a page of
-    //     later.
-    if (m_hosted_extension_uuid.has_value()) {
-        if (m_hosted_extension_uuid != uuid)
-            dbgln("WebContent process acting for extension {} also hosts a page of extension {}", *m_hosted_extension_uuid, uuid);
-        return;
+    if (process_use == ProcessUse::New && !m_isolation_key.has_value())
+        return true;
+    if (!IsolationKey::allows_hosting(m_isolation_key, document))
+        return false;
+    auto const& key = document.isolation_key();
+    if (!key.has_value())
+        return true;
+    if (key->owner.has<IsolationKey::Extension>())
+        return hosted_extension() != nullptr;
+    if (auto const* sandboxed = key->owner.get_pointer<IsolationKey::SandboxedOrigin>()) {
+        if (auto extension = Application::extension_registry().extension_for_origin(sandboxed->origin))
+            return extension == extension_of_hosted_sandboxed_documents();
     }
-    m_hosted_extension_uuid = move(uuid);
-    // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created,
-    //     so the process acts for the extension as it is now. An extension that loads again, as with a changed manifest,
-    //     gets processes of its own.
-    m_hosted_extension = Application::extension_registry().find_by_uuid(*m_hosted_extension_uuid);
-    if (m_hosted_extension)
-        async_set_hosted_extension(*m_hosted_extension_uuid, m_hosted_extension->api_bootstrap_json(is_private()));
+    return true;
+}
+
+bool WebContentClient::prepare_to_host(CanonicalDocument const& document, ProcessUse process_use)
+{
+    if (!can_host(document, process_use))
+        return false;
+
+    if (auto const& key = document.isolation_key(); key.has_value() && !m_isolation_key.has_value())
+        take_isolation_key(*key);
+    return true;
+}
+
+void WebContentClient::start_worker_thread(WebWorkerClient const& worker, IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end)
+{
+    VERIFY(worker.host() == this);
+    VERIFY(m_pages.is_empty());
+    auto const& settings = *worker.inside_settings();
+    auto const& key = settings.isolation_key();
+    take_isolation_key({ key.has_value() ? key->owner : IsolationKey::Owner { settings.origin() } });
+    async_start_worker_thread(move(worker_end), worker.agent_type());
+}
+
+void WebContentClient::take_isolation_key(IsolationKey const& key)
+{
+    VERIFY(!m_isolation_key.has_value());
+    m_isolation_key = key;
+
+    if (auto const* extension = key.owner.get_pointer<IsolationKey::Extension>()) {
+        m_extension = Application::extension_registry().find_by_uuid(extension->uuid);
+        // NB: The process needs this before it creates any of the extension's pages.
+        if (m_extension)
+            async_set_hosted_extension(extension->uuid, m_extension->api_bootstrap_json(is_private()));
+    } else if (auto const* sandboxed = key.owner.get_pointer<IsolationKey::SandboxedOrigin>()) {
+        m_extension = Application::extension_registry().extension_for_origin(sandboxed->origin);
+    }
+}
+
+Optional<String> WebContentClient::hosted_web_ui() const
+{
+    if (!m_isolation_key.has_value())
+        return {};
+    if (auto const* web_ui = m_isolation_key->owner.get_pointer<IsolationKey::WebUI>())
+        return web_ui->host;
+    return {};
+}
+
+Optional<String> WebContentClient::hosted_extension_uuid() const
+{
+    if (!m_isolation_key.has_value())
+        return {};
+    if (auto const* extension = m_isolation_key->owner.get_pointer<IsolationKey::Extension>())
+        return extension->uuid;
+    return {};
 }
 
 RefPtr<Extension> WebContentClient::hosted_extension() const
 {
-    if (!m_hosted_extension || !m_hosted_extension->is_loaded())
+    if (!m_extension || !m_extension->is_loaded() || !m_isolation_key->owner.has<IsolationKey::Extension>())
         return nullptr;
-    return m_hosted_extension;
+    return m_extension;
+}
+
+RefPtr<Extension> WebContentClient::extension_of_hosted_pages() const
+{
+    // A standalone worker hosts none of the extension's windows, and a page of the extension that a cross-origin
+    // isolated page embeds is kept apart from them.
+    auto extension = hosted_extension();
+    if (!extension || m_pages.is_empty() || m_isolation_key->is_cross_origin_isolated)
+        return nullptr;
+    return extension;
 }
 
 RefPtr<Extension> WebContentClient::extension_of_hosted_sandboxed_documents() const
 {
-    if (!m_extension_of_hosted_sandboxed_documents || !m_extension_of_hosted_sandboxed_documents->is_loaded())
+    if (!m_extension || !m_extension->is_loaded() || !m_isolation_key->owner.has<IsolationKey::SandboxedOrigin>())
         return nullptr;
-    return m_extension_of_hosted_sandboxed_documents;
+    return m_extension;
 }
 
-void WebContentClient::set_extension_of_hosted_sandboxed_documents(Extension& extension)
+RefPtr<WebContentClient> WebContentClient::process_hosting_extension(IsolationKey const& key, IsPrivate is_private)
 {
-    if (!m_extension_of_hosted_sandboxed_documents)
-        m_extension_of_hosted_sandboxed_documents = extension;
-}
-
-RefPtr<WebContentClient> WebContentClient::process_hosting_extension(StringView extension_uuid, IsPrivate is_private)
-{
+    VERIFY(key.owner.has<IsolationKey::Extension>());
     RefPtr<WebContentClient> process;
     for_each_client([&](WebContentClient& client) {
-        auto hosted_extension = client.hosted_extension();
-        if (client.is_open() && !client.has_requested_close() && client.is_private() == is_private && hosted_extension && hosted_extension->uuid() == extension_uuid) {
+        // NB: A standalone worker with the key hosts no pages.
+        if (client.is_available_for_reuse() && client.is_private() == is_private && client.isolation_key() == key && !client.m_pages.is_empty() && client.hosted_extension()) {
             process = client;
             return IterationDecision::Break;
         }
+        return IterationDecision::Continue;
+    });
+    return process;
+}
+
+void WebContentClient::did_host_document(CanonicalDocument const& document)
+{
+    VERIFY(IsolationKey::allows_hosting(m_isolation_key, document));
+
+    // NB: What kept ending the connections can have been the page that a tab leaves for this document.
+    if (document.is_top_level())
+        m_compositor_connection_losses.forget();
+
+    // The process makes the document's requests through the RequestServer of the document's top-level site.
+    m_request_server_site_bindings.bind_sites_of(document);
+
+    if (m_tab_sharing.has<CannotShareTabs>() || Web::HTML::url_matches_about_blank(document.creation_url()))
+        return;
+    if (document.may_share_a_process_with_tabs_of_its_origin()) {
+        if (m_tab_sharing.has<OnlyBlankDocuments>())
+            m_tab_sharing = document.origin();
+        else if (auto const* origin = m_tab_sharing.get_pointer<URL::Origin>(); origin && *origin != document.origin())
+            m_tab_sharing = TabsOfSeveralOrigins {};
+        return;
+    }
+
+    // NB: The key already accounts for the site of a frame, including a data: frame made by the tab.
+    if (!m_tab_sharing.has<OnlyBlankDocuments>() && !document.is_top_level() && (!document.origin().is_opaque() || document.creation_url().scheme() == "data"sv))
+        return;
+    m_tab_sharing = CannotShareTabs {};
+}
+
+bool WebContentClient::can_share_tabs_with(CanonicalDocument const& document) const
+{
+    if (!m_isolation_key.has_value() || m_isolation_key != document.isolation_key() || !document.may_share_a_process_with_tabs_of_its_origin())
+        return false;
+
+    auto const setting = Application::settings().tab_settings().tab_processes;
+    auto const* origin = m_tab_sharing.get_pointer<URL::Origin>();
+    if (setting == TabProcesses::PerSite)
+        return origin || m_tab_sharing.has<TabsOfSeveralOrigins>();
+    return setting == TabProcesses::PerOrigin && origin && *origin == document.origin();
+}
+
+bool WebContentClient::can_reuse_for_first_document_of_tab(CanonicalDocument const& document) const
+{
+    return m_tab_sharing.has<OnlyBlankDocuments>() ? can_reuse_for(document) : can_share_tabs_with(document);
+}
+
+RefPtr<WebContentClient> WebContentClient::process_to_share_tabs_with(CanonicalDocument const& document, BrowsingSession const& session)
+{
+    RefPtr<WebContentClient> process;
+    for_each_client([&](WebContentClient& client) {
+        if (&client.session() != &session || !client.is_available_for_reuse())
+            return IterationDecision::Continue;
+        if (client.can_share_tabs_with(document) && (!process || client.child_id() < process->child_id()))
+            process = client;
         return IterationDecision::Continue;
     });
     return process;
@@ -696,6 +743,21 @@ void WebContentClient::remember_compositor_context(Web::CompositorContextId cont
     m_compositor_contexts.set(context_id, page_id);
 }
 
+void WebContentClient::send_browser_state()
+{
+    auto& application = Application::the();
+    if (auto system_font_family = application.system_font_family(); system_font_family.has_value())
+        async_set_system_font_family(system_font_family.release_value());
+    application.send_system_time_zone_to(*this);
+    async_set_site_compatibility_data(application.site_compatibility_data());
+    // A renderer only learns site permissions when it hosts the site and asks.
+    async_set_permission_snapshot(session().permission_manager->snapshot_for(permission_origins()));
+    if (auto* bidi = WebDriverBiDi::the())
+        bidi->push_session_state_for_client(*this);
+    application.send_content_blockers(*this);
+    async_set_urls_that_extensions_observe(Vector<String> { ExtensionWebRequests::urls_that_extensions_observe(is_private()) });
+}
+
 void WebContentClient::set_initialization_state(Badge<Application>, u64 cross_process_id_namespace, Web::HTML::RendererSeed const& renderer_seed)
 {
     VERIFY(!m_cross_process_id_namespace.has_value());
@@ -805,30 +867,23 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
     close_server_if_unused();
 }
 
-void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
+NonnullRefPtr<WebContentPage> WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
 {
-    auto& page = open_page(page_id, traversable);
+    NonnullRefPtr page = open_page(page_id, traversable);
     if (m_unassigned_initial_page_id == page_id)
         m_unassigned_initial_page_id.clear();
     Application::process_manager().cancel_forced_exit(child_id());
 
-    page.view().send_preferences_to_page(page);
-    page.view().send_force_dark_to_embedded_page(page);
-    if (Application::browser_options().webdriver_browser_endpoint.has_value())
-        Application::the().push_webdriver_session_config(page);
-    page.async_set_has_focus(traversable.has_system_focus());
-    page.async_set_viewport_is_fullscreen(page.view().is_fullscreen());
-    if (auto focused_navigable_id = traversable.focused_navigable_id(); focused_navigable_id.has_value())
-        page.async_set_focused_navigable(*focused_navigable_id);
+    return page;
 }
 
-Optional<Web::PageId> WebContentClient::page_id_for_traversable(CanonicalTraversable const& traversable) const
+RefPtr<WebContentPage> WebContentClient::page_for_traversable(CanonicalTraversable const& traversable) const
 {
-    for (auto const& [page_id, page] : m_pages) {
+    for (auto const& [_, page] : m_pages) {
         if (page->is_open() && &page->traversable() == &traversable)
-            return page_id;
+            return page;
     }
-    return {};
+    return nullptr;
 }
 
 void WebContentClient::unregister_embedded_page(Web::PageId page_id)
@@ -988,6 +1043,13 @@ ErrorOr<void> WebContentClient::recreate_compositor_contexts(Badge<Application>)
     return {};
 }
 
+void WebContentClient::did_lose_compositor_connection(i32 connection_id)
+{
+    // NB: A Compositor that took the place of another one may have connected the process again by now.
+    if (m_compositor_connection_id == connection_id)
+        Application::the().reconnect_after_compositor_connection_loss(*this);
+}
+
 void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Application>)
 {
     if (!is_open())
@@ -1027,10 +1089,10 @@ void WebContentClient::did_lose_process()
     forget_screen_capture_server();
     forget_webdriver_bidi_observed_fetches();
     // NB: A new process may already host pages of the extension, and have made items, while an old one exits.
-    if (auto extension = hosted_extension()) {
+    if (auto extension = extension_of_hosted_pages()) {
         bool is_last_host = true;
         for_each_client([&](WebContentClient& client) {
-            if (&client != this && client.is_open() && !client.has_requested_close() && client.hosted_extension() == extension) {
+            if (&client != this && client.is_available_for_reuse() && client.extension_of_hosted_pages() == extension) {
                 is_last_host = false;
                 return IterationDecision::Break;
             }
@@ -1041,6 +1103,16 @@ void WebContentClient::did_lose_process()
     }
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
+
+    if (!requested_close) {
+        Vector<NonnullRefPtr<WebContentPage>> pages;
+        for_each_page([&](WebContentPage& page) {
+            pages.append(page);
+            return IterationDecision::Continue;
+        });
+        for (auto const& page : pages)
+            page->traversable().activate_next_document_of_lost_page(*page);
+    }
 
     struct LostPage {
         NonnullRefPtr<WebContentPage> page;
@@ -1181,11 +1253,6 @@ bool WebContentClient::renderers_may_synthesize_input_for_testing()
     // The internals object dispatches input as though the user produced it.
     return Application::web_content_options().is_test_mode == IsTestMode::Yes
         || Application::web_content_options().expose_internals_object == ExposeInternalsObject::Yes;
-}
-
-bool WebContentClient::may_read_local_files() const
-{
-    return m_has_hosted_local_file_content;
 }
 
 Messages::WebContentClient::DidRequestAllCookiesWebdriverResponse WebContentClient::did_request_all_cookies_webdriver(URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context)
@@ -1660,6 +1727,11 @@ void WebContentClient::register_dedicated_worker(Web::PageId page_id, Web::HTML:
 {
     if (auto* page = this->page(page_id))
         page->register_dedicated_worker(move(request), move(end));
+}
+
+void WebContentClient::did_terminate_dedicated_worker(Web::HTML::WorkerAgentOwnerToken owner_token)
+{
+    WorkerAgentManager::the().owner_did_terminate_dedicated_worker(*this, owner_token);
 }
 
 void WebContentClient::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
@@ -2496,24 +2568,16 @@ void WebContentClient::request_webrtc_client_connection(IPC::ChannelEnd<WebRTCCl
     did_change_activity();
 }
 
-void WebContentClient::did_host_document_of_site(Utf16String site)
+Optional<Utf16String> WebContentClient::site_for_image_decoder() const
 {
-    if (m_has_hosted_documents_of_several_sites)
-        return;
-    if (m_site_of_hosted_documents.has_value() && *m_site_of_hosted_documents != site) {
-        m_has_hosted_documents_of_several_sites = true;
-        m_site_of_hosted_documents.clear();
-        // Only the processes of one site may share a decoder, so this one asks for its own when it next needs one.
-        if (ImageDecoderManager::the().remove_client_from_decoder_of_site(child_id()))
-            async_disconnect_from_image_decoder();
-        return;
-    }
-    m_site_of_hosted_documents = move(site);
+    if (!m_isolation_key.has_value())
+        return {};
+    return m_isolation_key->site_for_image_decoder();
 }
 
 void WebContentClient::connect_new_image_decoder_client(IPC::ChannelEnd<ImageDecoderServerEndpoint> client, Optional<u64>& client_generation)
 {
-    ImageDecoderManager::the().connect_requesting_process(child_id(), m_session, m_site_of_hosted_documents, move(client), client_generation);
+    ImageDecoderManager::the().connect_requesting_process(child_id(), m_session, site_for_image_decoder(), move(client), client_generation);
 }
 
 void WebContentClient::request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client)

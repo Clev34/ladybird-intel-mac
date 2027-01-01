@@ -10,6 +10,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/Pointers.h>
@@ -89,9 +90,6 @@ void web_page_note_press_event(DOM::Document* document, PressEvent event)
     case PressEvent::TakesFocus:
         page.set_focused_navigable(*navigable);
         break;
-    case PressEvent::ChangesKeyboardScrollTarget:
-        page.invalidate_compositor_keyboard_scroll_state_for_document(*document);
-        break;
     }
 }
 
@@ -123,7 +121,7 @@ bool web_page_compositor_display_list_is_outdated(DOM::Document* document)
     if (!compositor_structural_epoch.has_value() || !root_document || !root_document->has_paint_state())
         return false;
     Layout::ForcedReadScope read { *root_document };
-    return *compositor_structural_epoch != Layout::RustFFI::render_state_visual_context_tree_structural_epoch(root_document->layout_node_arena().host(), read);
+    return *compositor_structural_epoch != Layout::RustFFI::render_state_visual_context_tree_structural_epoch(root_document->render_host(), read);
 }
 
 void web_page_adopt_async_scroll_offsets(DOM::Document* document)

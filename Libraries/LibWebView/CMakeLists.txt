@@ -71,6 +71,7 @@ set(SOURCES
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
+    IsolationKey.cpp
     LingeringIndicator.cpp
     MediaSessionCoordinator.cpp
     NavigationLoader.cpp
@@ -148,6 +149,7 @@ set(SOURCES
     WebDriverBiDiNetwork.cpp
     WebDriverBiDiNetworkEvents.cpp
     WebDriverBrowserConnection.cpp
+    WebLockRegistry.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
     WebUI/ApplicationWebUI.cpp

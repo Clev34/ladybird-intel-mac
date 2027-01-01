@@ -27,6 +27,7 @@ use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Tells each client among the `count` slots at `slots` that is not null that its image data changed. Rereads each
     /// slot as it gets to it, as a client told before may unregister one after it.
     fn web_html_decoded_image_data_notify_clients(slots: *const Cell<*mut c_void>, count: usize);
@@ -60,30 +61,6 @@ pub struct DecodedImageDataFacts {
     pub natural_height: i32,
     /// For a Bitmap, its BitmapImage; for an AnimatedBitmap, its AnimatedImage; for a Vector, the SVG::SVGSVGElement at the root of its document, which the cell keeps alive.
     pub content: *const c_void,
-}
-
-/// The sizing of an SVG image, from the style of its root element, in raw CSS pixels.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct VectorSizing {
-    pub has_width: bool,
-    pub has_height: bool,
-    pub width: i32,
-    pub height: i32,
-}
-
-/// How to paint an SVG image: the host of its document, which keeps it rendered for the key, the key in raw CSS pixels,
-/// and the size of the recording.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VectorImagePaint {
-    pub host: *const c_void,
-    pub css_width: i32,
-    pub css_height: i32,
-    pub raster_scale: f32,
-    pub color_scheme: u8,
-    pub list_width: i32,
-    pub list_height: i32,
 }
 
 /// What tests read of an animated image.

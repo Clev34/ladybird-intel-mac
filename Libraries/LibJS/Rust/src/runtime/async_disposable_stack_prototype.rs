@@ -4,29 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::async_disposable_stack::{AsyncDisposableStack, AsyncDisposableState};
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
 use crate::runtime::disposable_resource_stack::{AsyncDisposeResourcesStep, DisposableResourceStack};
 use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, raw_native};
+use crate::runtime::native_function::{NativeClosure, NativeFunction, raw_native};
 use crate::runtime::object::define_prototype;
 use crate::runtime::promise::{Promise, promise_resolve};
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability, try_or_reject};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::{typed_this_object, typed_this_value};
 use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{alias, getter, intrinsic, method, static_property_table, string};
+use libgc_api::Trace;
 
 define_prototype!(AsyncDisposableStackPrototype);
 
@@ -38,40 +35,29 @@ fn current_realm(vm: &Vm) -> Gc<Realm> {
 }
 
 impl AsyncDisposableStackPrototype {
-    fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &NAMES;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let define = |property_key: &PropertyKey, function, length| {
-            object.define_native_function(vm, realm, property_key, function, length, attr, None);
-        };
-        define(&names.adopt, raw_native!(AsyncDisposableStackPrototype::adopt), 2);
-        define(&names.defer, raw_native!(AsyncDisposableStackPrototype::defer), 1);
-        define(
-            &names.disposeAsync,
-            raw_native!(AsyncDisposableStackPrototype::dispose_async),
-            0,
-        );
-        object.define_native_accessor(
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
             vm,
-            realm,
-            &names.disposed,
-            raw_native!(AsyncDisposableStackPrototype::disposed_getter),
-            None,
-            attr,
+            static_property_table!([
+                method("adopt", raw_native!(AsyncDisposableStackPrototype::adopt), 2),
+                method("defer", raw_native!(AsyncDisposableStackPrototype::defer), 1),
+                method(
+                    "disposeAsync",
+                    raw_native!(AsyncDisposableStackPrototype::dispose_async),
+                    0
+                ),
+                getter("disposed", raw_native!(AsyncDisposableStackPrototype::disposed_getter)),
+                method("move", raw_native!(AsyncDisposableStackPrototype::move_), 0),
+                method("use", raw_native!(AsyncDisposableStackPrototype::use_), 1),
+                intrinsic("constructor", |vm, realm| {
+                    Value::from_object(realm.intrinsics().async_disposable_stack_constructor(vm))
+                }),
+                // 12.4.3.7 AsyncDisposableStack.prototype [ @@asyncDispose ] (), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype-@@asyncDispose
+                alias("@@asyncDispose", "disposeAsync"),
+                // 12.4.3.8 AsyncDisposableStack.prototype [ @@toStringTag ], https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype-@@toStringTag
+                string("@@toStringTag", "AsyncDisposableStack"),
+            ]),
         );
-        define(&names.move_, raw_native!(AsyncDisposableStackPrototype::move_), 0);
-        define(&names.use_, raw_native!(AsyncDisposableStackPrototype::use_), 1);
-
-        // 12.4.3.7 AsyncDisposableStack.prototype [ @@asyncDispose ] (), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype-@@asyncDispose
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().async_dispose),
-            object.get_without_side_effects(vm, &names.disposeAsync),
-            attr,
-        );
-
-        // 12.4.3.8 AsyncDisposableStack.prototype [ @@toStringTag ], https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype-@@toStringTag
-        object.define_to_string_tag(vm, "AsyncDisposableStack");
     }
 
     // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.adopt
@@ -98,21 +84,14 @@ impl AsyncDisposableStackPrototype {
         }
 
         // 5. Let closure be a new Abstract Closure with no parameters that captures value and onDisposeAsync and performs the following steps when called:
-        let closure = |vm: &Vm, &(value, on_dispose_async): &(Value, Gc<FunctionObject>)| {
-            // a. Return ? Call(onDisposeAsync, undefined, « value »).
-            call_function_object(vm, on_dispose_async, Value::UNDEFINED, &[value])
-        };
-
         // 6. Let func be CreateBuiltinFunction(closure, 0, "", « »).
-        let func = NativeFunction::create(
+        let func = NativeFunction::create_anonymous_closure(
             vm,
-            (value, on_dispose_async.as_function()),
-            closure,
+            DisposeAdoptedAsync {
+                value,
+                on_dispose_async: on_dispose_async.as_function(),
+            },
             0,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
         );
 
         // 7. Perform ! AddDisposableResource(asyncDisposableStack.[[DisposableResourceStack]], undefined, async-dispose, func).
@@ -320,16 +299,11 @@ fn continue_dispose_resources(
     // 3. Let fulfilledClosure be a new Abstract Closure with parameters (v) that captures asyncContext and performs the
     //    following steps when called:
     // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-    let on_fulfilled = NativeFunction::create_anonymous(
+    let on_fulfilled = NativeFunction::create_anonymous_closure(
         vm,
-        (stack, promise_capability),
-        |vm, &(stack, promise_capability): &(Gc<DisposableResourceStack>, Gc<PromiseCapability>)| {
-            // d. Resume the suspended evaluation of asyncContext using NormalCompletion(v) as the result of the
-            //    operation that suspended it.
-            continue_dispose_resources(vm, stack, promise_capability, Completion::normal(vm.argument(0)));
-
-            // f. Return undefined.
-            Ok(Value::UNDEFINED)
+        DisposeAwaited {
+            stack,
+            promise_capability,
         },
         1,
     );
@@ -337,21 +311,11 @@ fn continue_dispose_resources(
     // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs
     //    the following steps when called:
     // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-    let on_rejected = NativeFunction::create_anonymous(
+    let on_rejected = NativeFunction::create_anonymous_closure(
         vm,
-        (stack, promise_capability),
-        |vm, &(stack, promise_capability): &(Gc<DisposableResourceStack>, Gc<PromiseCapability>)| {
-            // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the
-            //    operation that suspended it.
-            continue_dispose_resources(
-                vm,
-                stack,
-                promise_capability,
-                Completion::new(CompletionType::Throw, vm.argument(0)),
-            );
-
-            // f. Return undefined.
-            Ok(Value::UNDEFINED)
+        DisposeRejected {
+            stack,
+            promise_capability,
         },
         1,
     );
@@ -366,4 +330,71 @@ fn continue_dispose_resources(
             Value::from_object(on_rejected),
             None,
         );
+}
+
+/// AsyncDisposableStack: await fulfilled
+#[derive(Trace)]
+struct DisposeAwaited {
+    stack: Gc<DisposableResourceStack>,
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DisposeAwaited {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            stack,
+            promise_capability,
+        } = *self;
+        // d. Resume the suspended evaluation of asyncContext using NormalCompletion(v) as the result of the
+        //    operation that suspended it.
+        continue_dispose_resources(vm, stack, promise_capability, Completion::normal(vm.argument(0)));
+
+        // f. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// AsyncDisposableStack: await rejected
+#[derive(Trace)]
+struct DisposeRejected {
+    stack: Gc<DisposableResourceStack>,
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DisposeRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            stack,
+            promise_capability,
+        } = *self;
+        // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the
+        //    operation that suspended it.
+        continue_dispose_resources(
+            vm,
+            stack,
+            promise_capability,
+            Completion::new(CompletionType::Throw, vm.argument(0)),
+        );
+
+        // f. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// AsyncDisposableStack.prototype.adopt: closure
+#[derive(Trace)]
+struct DisposeAdoptedAsync {
+    value: Value,
+    on_dispose_async: Gc<FunctionObject>,
+}
+
+impl NativeClosure for DisposeAdoptedAsync {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            value,
+            on_dispose_async,
+        } = *self;
+        // a. Return ? Call(onDisposeAsync, undefined, « value »).
+        call_function_object(vm, on_dispose_async, Value::UNDEFINED, &[value])
+    }
 }

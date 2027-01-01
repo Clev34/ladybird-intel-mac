@@ -6,9 +6,6 @@
 
 //! CSS animation value interpolation.
 
-// Animation values use the same thread-confined shared graph as the rest of the style core.
-#![allow(clippy::arc_with_non_send_sync)]
-
 use crate::css::style_value::{
     BackgroundSizePayload, BorderImageSlicePayload, BorderRadiusPayload, BorderRadiusRectPayload, CalculatedPayload,
     ColorFunctionPayload, FunctionPayload, GridTrackSizeListPayload, OpenTypeTaggedPayload, PositionPayload,
@@ -910,15 +907,6 @@ fn angle_to_degrees(value: f64, unit: u8) -> Option<f64> {
     Some(value * ratio)
 }
 
-/// Another reference to `value`.
-///
-/// # Safety
-/// `value` must live in a shared style value allocation.
-unsafe fn retain_shared_value(value: &StyleValueData) -> RetainedStyleValueData {
-    // SAFETY: The caller guarantees a shared allocation, which the new reference keeps alive.
-    unsafe { RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(value)) }
-}
-
 /// The nearer of the two values, or nothing where the animation does not allow discrete steps.
 fn discrete_value(
     context: Option<&FfiAnimationContext>,
@@ -930,7 +918,7 @@ fn discrete_value(
         return None;
     }
     let value = if delta < 0.5 { from } else { to };
-    Some(unsafe { retain_shared_value(value) })
+    Some(unsafe { RetainedStyleValueData::retaining(value) })
 }
 
 fn interpolate_visibility(from: &StyleValueData, to: &StyleValueData, delta: f64) -> Option<RetainedStyleValueData> {
@@ -2974,6 +2962,12 @@ fn composite_individual_transform(
     None
 }
 
+fn auto_value() -> RetainedStyleValueData {
+    RetainedStyleValueData::from_owned(StyleValueData::Keyword {
+        keyword: crate::css::css_enums::keyword::AUTO,
+    })
+}
+
 /// Combines two values of one type component by component, for the types where the result only holds the combined
 /// components. Returns none for other types.
 fn combine_components(
@@ -2991,6 +2985,38 @@ fn combine_components(
                 size_y: combine(&first.size_y, &second.size_y)?,
             }))
         }
+        // NB: Typed OM stores a background size that is only a width as that width. Its height is auto.
+        (
+            StyleValueData::BackgroundSize(first),
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+        ) => StyleValueData::BackgroundSize(StyleValueBox::new(BackgroundSizePayload {
+            size_x: combine(&first.size_x, &RetainedStyleValueData::from_owned(second.clone()))?,
+            size_y: combine(&first.size_y, &auto_value())?,
+        })),
+        (
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+            StyleValueData::BackgroundSize(second),
+        ) => StyleValueData::BackgroundSize(StyleValueBox::new(BackgroundSizePayload {
+            size_x: combine(&RetainedStyleValueData::from_owned(first.clone()), &second.size_x)?,
+            size_y: combine(&auto_value(), &second.size_y)?,
+        })),
+        // NB: Typed OM stores the offset of a background-position-x or background-position-y layer on its own.
+        (
+            StyleValueData::Edge { offset: first, .. },
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+        ) if first.optional_data().is_some() => StyleValueData::Edge {
+            has_edge: false,
+            edge: 0,
+            offset: combine(first, &RetainedStyleValueData::from_owned(second.clone()))?,
+        },
+        (
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+            StyleValueData::Edge { offset: second, .. },
+        ) if second.optional_data().is_some() => StyleValueData::Edge {
+            has_edge: false,
+            edge: 0,
+            offset: combine(&RetainedStyleValueData::from_owned(first.clone()), second)?,
+        },
         (StyleValueData::Position(first), StyleValueData::Position(second)) => {
             // https://www.w3.org/TR/css-values-4/#combine-positions
             // FIXME: Interpolation of <position> is defined as the independent interpolation of each component (x, y) normalized as an offset from the top left corner as a <length-percentage>.
@@ -7078,7 +7104,7 @@ pub(crate) fn interpolate_value(
         // The property is not animatable. It is not processed when listed in an animation keyframe, and is not affected by transitions.
         // NB: Such values are normally filtered before evaluation. Preserve the C++ scalar API's
         //     existing endpoint behavior if one reaches this lower-level operation.
-        return Some(unsafe { retain_shared_value(to) });
+        return Some(unsafe { RetainedStyleValueData::retaining(to) });
     }
     interpolate_by_animation_type(context, property_id, from, to, delta)
         .or_else(|| discrete_value(context, from, to, delta))

@@ -21,7 +21,6 @@ use hashbrown::HashMap;
 
 use super::attributes::fly_string_of;
 use super::attributes::set_an_attribute_value;
-use super::bindings::main_thread_and_node;
 use super::cssom_view;
 use super::cssom_view::element_scroll_offset;
 use super::cssom_view::publish_element_scroll_offset;
@@ -38,11 +37,10 @@ use super::element_core::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT;
 use super::element_core::ElementCore;
 use super::element_core::ElementRareCore;
 use super::element_style::{
-    clear_styles, host_with_layout_arena, invalidate_style_after_children_changed,
-    play_or_cancel_animations_after_display_property_change, record_partial_relayout_escape,
+    clear_styles, invalidate_style_after_children_changed, play_or_cancel_animations_after_display_property_change,
+    record_partial_relayout_escape,
 };
 use super::fullscreen;
-use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::inline_style::set_inline_style_from_attribute;
 use super::language::parent_or_shadow_host_element;
@@ -90,7 +88,7 @@ use crate::css::style::arrivals::record_element_input_changed;
 use crate::css::style::arrivals::record_waiting_element_classes_changed;
 use crate::css::style::arrivals::record_waiting_element_id_changed;
 use crate::css::style::boundary::StyleChange;
-use crate::css::style::bridge::style_engine_record_identity;
+use crate::css::style::bridge::host_record_identity;
 use crate::css::style::document_style::mark_style_attribute_dirty;
 use crate::css::style::dom_inputs::record_element_attribute_changed;
 use crate::css::style::engine_calls::park_element_random_base_values;
@@ -99,12 +97,13 @@ use crate::css::style::index::StyleAtomID;
 use crate::css::style::non_author_sheets::require_namespace_sheet;
 use crate::css::style::pipeline::Record;
 use crate::css::style::random_bases::ParkedBaseValues;
-use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::scope_sheets::note_counter_style_scope_to_settle;
+use crate::css::style::sheet_input;
 use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style::style_computer::record_published_style_to_recompute;
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::entry_node::EntryNode;
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::cssom_view::host_of;
 use crate::dom::hooks::InlineType;
 use crate::dom::weak_node::WeakNode;
 use crate::editing::spelling;
@@ -123,9 +122,12 @@ use crate::painting::paint_changes;
 use crate::painting::paint_changes::PaintChange;
 use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use crate::stage::OnMainThread;
+use crate::stage::TreeChange;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Whether the CSP list of the relevant settings object of the document of `element` has a policy.
     fn web_dom_element_is_subject_to_content_security_policies(element: RawNodeRef) -> bool;
 }
@@ -195,6 +197,11 @@ impl<'a> Element<'a> {
 
     /// The element's style inherits from the slot the element is assigned to, or else from its parent or the host of
     /// the shadow root it is a child of.
+    ///
+    /// The slot case is specified in https://drafts.csswg.org/css-shadow-1/#slots-in-shadow-tree:
+    /// NOTE: A non-obvious result of assigning elements to slots is that they inherit from the slot they're assigned
+    ///       to. Their original light tree parent, and any deeper slots that their slot gets assigned to, don't affect
+    ///       inheritance.
     pub(crate) fn element_to_inherit_style_from(self) -> Option<Element<'a>> {
         if let Some(slot) = self.node.follow(self.core().assigned_slot()) {
             return slot.as_element();
@@ -305,7 +312,7 @@ pub(crate) fn set_prefix(main_thread: &mut MainThread<'_>, element: NodeRef, pre
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
 fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString<'_>>,
@@ -338,6 +345,7 @@ fn attribute_change_steps(
                 record_waiting_element_id_changed(element);
             } else if element.class_id().is_a(NodeClassId::SVGGeometryElement) {
                 // NB: The element's new ID was staged with the engine by handle_attribute_changes_of().
+                flush_deferred_style_change_event(main_thread, element.document());
                 record_published_style_to_recompute(main_thread, element);
             }
         }
@@ -368,7 +376,7 @@ fn attribute_change_steps(
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#the-style-attribute
-fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option<BorrowedString<'_>>) {
+fn style_attribute_changed(main_thread: &mut MayRunScript<'_>, element: NodeRef, value: Option<BorrowedString<'_>>) {
     let core = element.element_core().expect("only an element has a style attribute");
     let inline_style = core.inline_style().get();
 
@@ -378,7 +386,7 @@ fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, v
     }
 
     // NB: This is the last point at which the style from before the change can be committed.
-    flush_deferred_style_change_event(element.document());
+    flush_deferred_style_change_event(main_thread, element.document());
 
     // However, if the Should element's inline behavior be blocked by Content Security Policy? algorithm returns
     // "Blocked" when executed upon the attribute's element, "style attribute", and the attribute's value, then
@@ -414,7 +422,7 @@ fn style_attribute_is_blocked(main_thread: &mut MainThread<'_>, element: NodeRef
 }
 
 pub(super) fn tell_style_engine_of_attribute_change(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString<'_>>,
@@ -423,12 +431,18 @@ pub(super) fn tell_style_engine_of_attribute_change(
     let local_name = BorrowedString::of(name.local_name());
     let namespace = name.namespace().map(BorrowedString::of);
     let had_old_value = old_value.is_some();
+    // NB: These are the hints of the cells of a table, which is told of them right here.
+    if element.class_id() == NodeClassId::HTMLTableElement
+        && [ak::fly_string_raw!("border"), ak::fly_string_raw!("cellpadding")].contains(&local_name.raw())
+    {
+        flush_deferred_style_change_event(main_thread, element.document());
+    }
     record_element_attribute_changed(main_thread, element, local_name, namespace, had_old_value, value);
     invalidate_style_after_attribute_change(main_thread, element, local_name.raw(), had_old_value, value.is_some());
 }
 
 pub(super) fn run_attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString<'_>>,
@@ -474,7 +488,7 @@ pub(super) fn run_attribute_change_steps(
     .contains(&local_name)
     {
         table::publish_spans(main_thread, element);
-        if let Some(host) = host_with_layout_arena(main_thread, element)
+        if let Some(host) = host_of(main_thread, element)
             && let Some(node) = cssom_view::layout_node(main_thread, host, element)
         {
             layout_changes::render_state_restamp_table_spans(host, node);
@@ -502,12 +516,12 @@ pub(super) fn run_attribute_change_steps(
     }
 
     if local_name == ak::fly_string_raw!("id") || local_name == ak::fly_string_raw!("class") {
-        content_blocker::element_was_named(element);
+        content_blocker::element_was_named(main_thread, element);
     }
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
-pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+pub(super) fn insertion_steps(main_thread: &mut MayRunScript<'_>, inserted_node: NodeRef) {
     // NB: Keep in sync with connecting_element_insertion_steps_do_nothing().
     let core = inserted_node.element_core().expect("the node is an element");
 
@@ -524,7 +538,7 @@ pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
             document::element_with_id_was_added_or_removed(main_thread, inserted_node.document(), inserted_node);
         }
         if core.id().is_some() || !core.classes().is_empty() {
-            content_blocker::element_was_named(inserted_node);
+            content_blocker::element_was_named(main_thread, inserted_node);
         }
 
         if inserted_node.element_animations().is_some() {
@@ -595,7 +609,7 @@ pub(crate) fn is_render_blocking(element: NodeRef) -> bool {
 
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
 pub(super) fn removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     removed_node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
@@ -610,23 +624,25 @@ pub(super) fn removing_steps(
         // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism
         // Whenever a render-blocking element element becomes browsing-context disconnected, unblock rendering on element.
         if is_render_blocking(removed_node) {
-            unblock_rendering(main_thread, removed_node);
+            unblock_rendering(tree, removed_node);
         }
 
         let core = removed_node.element_core().expect("the node is an element");
         if core.id().is_some() {
-            document::element_with_id_was_added_or_removed(main_thread, document, removed_node);
+            document::element_with_id_was_added_or_removed(tree, document, removed_node);
         }
         // Only an element with an installed style could have registered anchor names.
         if has_installed_style {
-            // NB: An element that left with its shadow host still has its shadow root, which holds its anchor names.
-            let root = removed_node.root();
-            let anchor_name_root = if root.is_shadow_root() { root } else { old_root };
-            unregister_anchor_names_before_leaving_tree_scope(main_thread, removed_node, anchor_name_root);
+            unregister_anchor_names_before_leaving_tree_scope(tree, removed_node);
         }
     }
 
-    fullscreen::removing_steps(main_thread, removed_node);
+    // OPTIMIZATION: An element with its fullscreen flag set is in the top layer, so without a fullscreen element the
+    //               document holds no such element.
+    // NB: The steps look at the shadow-including inclusive descendants of the node.
+    if is_subtree_root == IsSubtreeRoot::Yes && fullscreen::fullscreen_element(document).is_some() {
+        tree.owe(fullscreen::removing_steps, removed_node);
+    }
 
     // https://w3c.github.io/pointerlock/#requirements
     // Pointer lock must be exited if the pointer-lock target becomes disconnected, or the user agent, window, or tab
@@ -638,7 +654,7 @@ pub(super) fn removing_steps(
     }
 
     if has_installed_style || synthetic_pseudo_elements(removed_node).next().is_some() {
-        clear_styles(main_thread, removed_node);
+        clear_styles(tree, removed_node);
     }
     clear_custom_highlight_styles(removed_node);
 
@@ -648,12 +664,12 @@ pub(super) fn removing_steps(
     }
 
     if removed_node.class_id().is_a(NodeClassId::HTMLElement) {
-        html_element::removing_steps(main_thread, removed_node, old_ancestor);
+        html_element::removing_steps(tree, removed_node, old_ancestor);
     }
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
-pub(super) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(super) fn children_changed_steps(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     let core = element.element_core().expect("the node is an element");
     if element.style_node_id().is_some() || core.flags() & ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION != 0 {
         invalidate_style_after_children_changed(main_thread, element);
@@ -667,33 +683,29 @@ pub(super) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: 
     }
 }
 
-/// Unregisters the anchor names `element` registered in the tree scope `tree_root` is the root of.
-pub(super) fn unregister_anchor_names_before_leaving_tree_scope(
-    main_thread: &MainThread<'_>,
-    element: NodeRef,
-    tree_root: NodeRef,
-) {
+/// Unregisters the anchor names of `element` from the tree scope that they are registered in.
+pub(super) fn unregister_anchor_names_before_leaving_tree_scope(main_thread: &MainThread<'_>, element: NodeRef) {
     // Positioned boxes in the scope left behind may hold geometry resolved against these names, which the partial
     // relayout planner's subtree check can no longer see.
-    if anchor_name_map::unregister_names_of(main_thread, element, tree_root) {
+    if anchor_name_map::unregister_names_of(main_thread, element) {
         record_partial_relayout_escape(main_thread, element, "AnchorNamesUnregisteredByElementRemoval");
     }
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-move-ext
 pub(super) fn moving_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     moved_node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
     subtree_root: NodeRef,
 ) {
     if moved_node.is_connected() {
-        anchor_name_map::register_again_after_move(main_thread, moved_node);
+        anchor_name_map::register_again_after_move(tree, moved_node, subtree_root, old_ancestor.root());
     }
 
     if is_subtree_root == IsSubtreeRoot::Yes {
-        reposition_associated_elements_after_move(main_thread, moved_node);
+        reposition_associated_elements_after_move(tree, moved_node);
     }
 
     // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
@@ -702,7 +714,7 @@ pub(super) fn moving_steps(
     }
 
     if moved_node.class_id().is_a(NodeClassId::HTMLElement) {
-        html_element::moving_steps(main_thread, moved_node, old_ancestor, subtree_root);
+        html_element::moving_steps(tree, moved_node, old_ancestor, subtree_root);
     }
 }
 
@@ -711,8 +723,7 @@ fn rare_core(element: &NodeRef) -> Option<&ElementRareCore> {
 }
 
 fn ensure_rare_core<'a>(main_thread: &mut MainThread<'_>, element: &'a NodeRef) -> &'a ElementRareCore {
-    hooks::ensure_rare_data(main_thread, *element);
-    rare_core(element).expect("the element has rare data")
+    &element.rare_data().ensure(main_thread).element
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-classlist
@@ -761,9 +772,9 @@ pub(crate) fn style(element: NodeRef) -> InterfaceObjectRef {
 /// Sets the property numbered `property` of the inline style of `element` to `value`, as setProperty() does, or
 /// removes it, as removeProperty() does, where `value` is none and `element` has an inline style.
 ///
-/// Allocates. Runs no script.
+/// Allocates. Can update style, but runs no script.
 pub(crate) fn set_inline_style_property(
-    _: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     property: u16,
     value: Option<&ak::Utf16String>,
@@ -774,7 +785,7 @@ pub(crate) fn set_inline_style_property(
     };
     if let Some(style) = style {
         let value = value.cloned().unwrap_or_default();
-        (node_object_hooks::hooks().set_css_style_property)(style, property, &value);
+        (node_object_hooks::hooks().set_css_style_property.get(main_thread))(style, property, &value);
     }
 }
 
@@ -833,12 +844,6 @@ pub(crate) fn is_intersection_observation_target(element: NodeRef) -> bool {
         && (bindings_hooks()
             .intersection_observers
             .is_intersection_observation_target)(element.cell())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_is_intersection_observation_target(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    is_intersection_observation_target(element)
 }
 
 pub fn set_registered_intersection_observers(cx: impl OnMainThread, element: &NodeCell, observers: NonNull<c_void>) {
@@ -945,9 +950,7 @@ fn publish_implicit_anchor_element(element: NodeRef) {
     let anchor = implicit_anchor_element(element)
         .filter(|anchor| anchor.document() == element.document())
         .and_then(NodeRef::style_node_id);
-    if let Some(host) = layout_node_arena_host(element.document(), true) {
-        layout_changes::set_implicit_anchor_element(host, style_node, anchor);
-    }
+    layout_changes::set_implicit_anchor_element(sheet_input::host_of(element.document()), style_node, anchor);
 }
 
 /// Has what is keyed by the style node of `element` follow it from `old_style_node` to the one it has.
@@ -999,7 +1002,7 @@ pub(crate) fn style_node_changed(
     if !element_scroll_offset(element).is_zero() {
         publish_element_scroll_offset(main_thread, element);
     }
-    pseudo_element::publish_scroll_offsets(main_thread, element);
+    pseudo_element::publish_scroll_offsets(element);
     let highlight_flags = document.document_core().highlight_flags();
     if highlight_flags.get() & DOCUMENT_HIGHLIGHT_HAS_CUSTOM_HIGHLIGHTS != 0 {
         highlight_flags.set(highlight_flags.get() | DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE);
@@ -1025,12 +1028,6 @@ pub(crate) fn animation_style_generation(main_thread: &mut MainThread<'_>, eleme
         generation.set(next_animation_style_generation());
     }
     generation.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_animation_style_generation(element: EntryNode<'_>) -> u64 {
-    let (mut main_thread, element) = element.enter();
-    animation_style_generation(&mut main_thread, element)
 }
 
 /// A stamp of the style of `element` and its flat tree descendants, which moves on as any of theirs does.
@@ -1059,9 +1056,7 @@ pub(super) fn set_subtree_style_generation(element: NodeRef, generation: u64) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_has_custom_highlight_styles(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
+pub(super) fn has_custom_highlight_styles(element: NodeRef) -> bool {
     style_extras(element).is_some_and(|style| !style.custom_highlight_styles.borrow().is_empty())
 }
 
@@ -1116,7 +1111,7 @@ pub(super) fn sync_custom_highlight_styles(element: NodeRef) {
             .custom_highlight_styles
             .borrow()
             .iter()
-            .map(|(&name, record)| (name, style_engine_record_identity(record)))
+            .map(|(&name, record)| (name, host_record_identity(record)))
             .collect()
     });
     paint_changes::queue(
@@ -1130,7 +1125,12 @@ pub(super) fn sync_custom_highlight_styles(element: NodeRef) {
 
 /// Has `element` have the class `class`, or not, as DOMTokenList's toggle(token, force) does.
 /// https://dom.spec.whatwg.org/#dom-domtokenlist-toggle
-pub(crate) fn set_class(main_thread: &mut MainThread<'_>, element: NodeRef, class: &ak::Utf16FlyString, present: bool) {
+pub(crate) fn set_class(
+    main_thread: &mut MayRunScript<'_>,
+    element: NodeRef,
+    class: &ak::Utf16FlyString,
+    present: bool,
+) {
     let mut classes: Vec<ak::Utf16FlyString> = Vec::new();
     for name in element.element_core().expect("only an element has classes").classes() {
         let name = name.to_fly_string();

@@ -58,9 +58,10 @@ enum class ScreenshotResult : u8 {
     Failed,
 };
 
-struct PlaceholderCanvasLink {
-    Compositing::CanvasId canvas_id;
-    u64 secret { 0 };
+// `Compositing_PlaceholderCanvasToken` of LibCompositing/Rust/src/ipc_types.rs.
+struct PlaceholderCanvasToken {
+    u64 high { 0 };
+    u64 low { 0 };
 };
 
 class WEB_API CompositorContextHandle {
@@ -126,7 +127,7 @@ public:
     void flush_canvas_2d_stream();
     void discard_canvas_2d_stream();
 
-    void commit_placeholder_canvas(PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
+    void commit_placeholder_canvas(PlaceholderCanvasToken, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
 
     // Has the compositor draw an image into the target, which must be a shareable BGRA8888 bitmap with premultiplied
     // alpha. Returns false if nothing was drawn.
@@ -138,8 +139,8 @@ public:
     // Has the compositor keep a snapshot of an image of the size, or of what an element draws. Returns none if the
     // compositor makes none.
     Optional<Snapshot> snapshot_image(Layout::RustFFI::FfiImageRasterization const&, Gfx::IntSize) const;
-    void capture_view_transition_image(DOM::Document const&, Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const&, Compositing::RustFFI::NodeSlotId element, bool is_document_element, void* image) const;
-    Optional<Snapshot> snapshot_element(DOM::Document const&, Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const&, Compositing::RustFFI::NodeSlotId element, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const;
+    void capture_view_transition_image(DOM::Element const&, Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Layout::RustFFI::FfiRecordingInputs const&, bool is_document_element, void* image) const;
+    Optional<Snapshot> snapshot_element(DOM::Element const&, Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Layout::RustFFI::FfiRecordingInputs const&, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const;
 
 protected:
     CompositorHost();

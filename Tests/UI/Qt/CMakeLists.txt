@@ -26,6 +26,20 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
     LIBS LibThreading ladybird_impl
 )
 
+if (WIN32)
+    add_executable(ExternalURLHandlerHelper ExternalURLHandlerHelper.cpp)
+    target_link_libraries(ExternalURLHandlerHelper PRIVATE Qt::Core)
+    # Not a console program: Windows sometimes stopped one before its main() ran, right after another one had exited.
+    ladybird_windows_bin(ExternalURLHandlerHelper)
+
+    ladybird_test("TestExternalURLHandlerWindows.cpp" UI/Qt
+        CUSTOM_MAIN "$<TARGET_OBJECTS:QtEventLoopTestMain>"
+        LIBS LibURL LibWebView ladybird_impl advapi32 ole32 shell32 shlwapi
+    )
+    target_compile_definitions(TestExternalURLHandlerWindows PRIVATE URL_HANDLER_HELPER="$<TARGET_FILE:ExternalURLHandlerHelper>")
+    add_dependencies(TestExternalURLHandlerWindows ExternalURLHandlerHelper)
+endif()
+
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
     TestBookmarkStore.cpp
@@ -64,6 +78,13 @@ set(TEST_SOURCES
     TestWindowCloseCoordinator.cpp
     TestWindowControlButton.cpp
 )
+
+# AppKit tracks swipes itself.
+if (NOT APPLE)
+    list(APPEND TEST_SOURCES
+        TestSwipeNavigation.cpp
+    )
+endif()
 
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)

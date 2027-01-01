@@ -2355,10 +2355,11 @@ impl<'pass> GridFormattingContext<'pass> {
                 row_lines_are_fixed,
             )
         };
-        let (template_row_count, template_column_count) = match grid_style.grid_template_areas_style_value.data() {
-            Some(StyleValueData::GridTemplateArea(payload)) => (payload.row_count, payload.column_count),
-            _ => (0, 0),
-        };
+        let (template_row_count, template_column_count) =
+            match grid_style.grid_template_areas_style_value.optional_data() {
+                Some(StyleValueData::GridTemplateArea(payload)) => (payload.row_count, payload.column_count),
+                _ => (0, 0),
+            };
         // https://drafts.csswg.org/css-grid-2/#explicit-grids
         // The size of the explicit grid is determined by the larger of the number of rows/columns defined by
         // grid-template-areas and the number of rows/columns sized by grid-template-rows/grid-template-columns.
@@ -8128,6 +8129,19 @@ impl<'pass> GridFormattingContext<'pass> {
         );
         if is_last_baseline {
             return alignment.with_last_baseline_fallback();
+        }
+        // INTEROP: The fallback alignment of first baseline is safe self-start. Like that of last baseline, other engines
+        //          don't make it safe, so the box stays at the start of its grid area where it overflows that.
+        let (keyword, _) = self.select_grid_axis(
+            axis,
+            SelfKeyword::justify_self_of(*style, Some(*self.container_style)),
+            SelfKeyword::align_self_of(*style, Some(*self.container_style)),
+        );
+        if keyword == SelfKeyword::Baseline {
+            return SelfAlignment {
+                safety: OverflowSafety::Default,
+                ..alignment
+            };
         }
         alignment
     }

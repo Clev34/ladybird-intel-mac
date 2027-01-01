@@ -12,14 +12,15 @@ use libcompositing_rust::webgl::ImageSource;
 use libgfx_rust::{IntRect, IntSize};
 
 use super::host::{
-    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, ImageCopy, MappedMemory, PresentOutcome,
-    WebGLHost,
+    ContextLoss, ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, ImageCopy, MappedMemory,
+    PresentOutcome, WebGLHost,
 };
 use crate::host::WebContentClientId;
 
 thread_local! {
     static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static NEXT_NAME: Cell<u32> = const { Cell::new(1) };
+    static SCRATCH_CANNOT_GROW: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn record(call: String) {
@@ -34,9 +35,18 @@ pub fn next_name() -> u32 {
     NEXT_NAME.replace(NEXT_NAME.get() + 1)
 }
 
+pub fn scratch_cannot_grow() -> bool {
+    SCRATCH_CANNOT_GROW.get()
+}
+
+pub fn set_scratch_cannot_grow(cannot_grow: bool) {
+    SCRATCH_CANNOT_GROW.set(cannot_grow);
+}
+
 pub fn reset() {
     take_calls();
     NEXT_NAME.set(1);
+    SCRATCH_CANNOT_GROW.set(false);
 }
 
 pub struct TestMemory {
@@ -82,6 +92,10 @@ pub struct FakeHost {
     pub copy_succeeds: Cell<bool>,
     pub conversion: RefCell<Option<ImageConversionOutcome<Vec<u8>>>>,
     pub has_presented_frame: Cell<bool>,
+    pub lost_contexts: RefCell<Vec<CanvasId>>,
+    pub gpu_was_reset: Cell<bool>,
+    pub can_antialias: Cell<bool>,
+    pub needs_lost_contexts_gone: Cell<bool>,
 }
 
 impl Default for FakeHost {
@@ -98,6 +112,10 @@ impl Default for FakeHost {
             copy_succeeds: Cell::new(true),
             conversion: RefCell::new(None),
             has_presented_frame: Cell::new(false),
+            lost_contexts: RefCell::new(Vec::new()),
+            gpu_was_reset: Cell::new(false),
+            can_antialias: Cell::new(true),
+            needs_lost_contexts_gone: Cell::new(false),
         }
     }
 }
@@ -120,16 +138,31 @@ impl WebGLHost for FakeHost {
             "host.create({}, {}, {}x{})",
             client.0, canvas_id.0, options.size.width, options.size.height
         ));
-        true
+        (self.can_antialias.get() || !options.antialias)
+            && (!self.needs_lost_contexts_gone.get() || self.lost_contexts.borrow().is_empty())
     }
 
     fn destroy_webgl_context(&self, client: WebContentClientId, canvas_id: CanvasId) {
         record(format!("host.destroy({}, {})", client.0, canvas_id.0));
+        self.lost_contexts.borrow_mut().retain(|&lost| lost != canvas_id);
     }
 
     fn make_webgl_context_current(&self, _: WebContentClientId, _: CanvasId) -> DefaultBuffers {
         record("host.make_current".into());
         self.defaults.get()
+    }
+
+    fn webgl_context_loss(&self, _: WebContentClientId, canvas_id: CanvasId) -> ContextLoss {
+        let is_lost = self.lost_contexts.borrow().contains(&canvas_id);
+        ContextLoss {
+            is_lost,
+            is_gpu_reset: is_lost && self.gpu_was_reset.get(),
+        }
+    }
+
+    fn idle_webgl_context_loss(&self, client: WebContentClientId, canvas_id: CanvasId) -> ContextLoss {
+        record(format!("host.check_idle({})", canvas_id.0));
+        self.webgl_context_loss(client, canvas_id)
     }
 
     fn resolve_webgl_drawing_buffer(&self, _: WebContentClientId, _: CanvasId) {

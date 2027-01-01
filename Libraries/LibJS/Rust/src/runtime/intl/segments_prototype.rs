@@ -8,17 +8,15 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::intl::segment_iterator::SegmentIterator;
 use crate::runtime::intl::segmenter::{Direction, create_segment_data_object, find_boundary};
 use crate::runtime::intl::segments::Segments;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::define_prototype;
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
-use crate::utf16::Utf16View;
+use crate::runtime::static_properties::{method, static_property_table};
 
 // 19.5.2 The %IntlSegmentsPrototype% Object, https://tc39.es/ecma402/#sec-%intlsegmentsprototype%-object
 define_prototype!(SegmentsPrototype);
@@ -28,18 +26,13 @@ fn typed_this_segments(vm: &Vm) -> ThrowCompletionOr<Gc<Segments>> {
 }
 
 impl SegmentsPrototype {
-    fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        object.define_native_functions(
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
             vm,
-            realm,
-            &[
-                (
-                    &PropertyKey::from(vm.well_known_symbols().iterator),
-                    raw_native!(SegmentsPrototype::symbol_iterator),
-                    0,
-                ),
-                (&NAMES.containing, raw_native!(SegmentsPrototype::containing), 1),
-            ],
+            static_property_table!([
+                method("@@iterator", raw_native!(SegmentsPrototype::symbol_iterator), 0),
+                method("containing", raw_native!(SegmentsPrototype::containing), 1),
+            ]),
         );
     }
 
@@ -54,10 +47,9 @@ impl SegmentsPrototype {
 
         // 4. Let string be segments.[[SegmentsString]].
         let string = segments.segments_string();
-        let string_view = Utf16View::of_string(&string);
 
         // 5. Let len be the length of string.
-        let length = string_view.length_in_code_units();
+        let length = string.length_in_utf16_code_units();
 
         // 6. Let n be ? ToIntegerOrInfinity(index).
         let n = vm.argument(0).to_integer_or_infinity(vm)?;
@@ -72,10 +64,10 @@ impl SegmentsPrototype {
             let segmenter = segmenter.as_mut().expect("a Segments object has an ICU segmenter");
 
             // 8. Let startIndex be FindBoundary(segmenter, string, n, before).
-            let start_index = find_boundary(segmenter, string_view, n as usize, Direction::Before);
+            let start_index = find_boundary(segmenter, string, n as usize, Direction::Before);
 
             // 9. Let endIndex be FindBoundary(segmenter, string, n, after).
-            let end_index = find_boundary(segmenter, string_view, n as usize, Direction::After);
+            let end_index = find_boundary(segmenter, string, n as usize, Direction::After);
 
             (start_index, end_index)
         };
@@ -84,8 +76,7 @@ impl SegmentsPrototype {
         Ok(Value::from_object(create_segment_data_object(
             vm,
             segmenter,
-            segments.segments_primitive_string(),
-            string_view,
+            string,
             start_index,
             end_index,
         )?))
@@ -107,7 +98,7 @@ impl SegmentsPrototype {
 
         // 5. Return ! CreateSegmentIterator(segmenter, string).
         Ok(Value::from_object(SegmentIterator::create(
-            vm, realm, segmenter, string, segments,
+            vm, realm, segmenter, string,
         )))
     }
 }

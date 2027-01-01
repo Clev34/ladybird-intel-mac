@@ -305,8 +305,7 @@ pub(crate) fn render_state_layout_tree_update_marks_need_build(host: &DocumentHo
 }
 
 /// Whether the node `style_node` names holds a layout tree update mark of its own.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_needs_layout_tree_update(host: &DocumentHost, style_node: u32) -> bool {
+pub(crate) fn render_state_needs_layout_tree_update(host: &DocumentHost, style_node: u32) -> bool {
     read_marks(host, style_node, LayoutTreeUpdateMarks::needs)
 }
 
@@ -899,8 +898,7 @@ pub(crate) fn render_state_mark_pseudo_element_box(
 }
 
 /// Marks the box of the row `row`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId, marks: FfiBoxMarks) {
+pub(crate) fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId, marks: FfiBoxMarks) {
     let target = MarkedBox::Row(row);
     queue_marks(host, target, marks);
 }

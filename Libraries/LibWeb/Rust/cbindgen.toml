@@ -30,14 +30,15 @@ rename_types = "PascalCase"
 # An ak::Span is laid out as an AK ReadonlySpan, which C++ passes it as.
 "Span" = "AK::ReadonlySpan"
 "SpanMut" = "AK::Span"
+# C++ only makes room for the counters of generations.
+"GenerationCounter" = "uint64_t"
+"SmallGeneration" = "uint32_t"
+"SmallGenerationCounter" = "uint32_t"
 # The kind of an async scroll node is laid out as a Web::AsyncScrollNodeKind.
 "AsyncScrollNodeKind" = "uint8_t"
 # A style engine handle is opaque to C++.
 "StyleEngineHandle" = "const void*"
 # What an unresolved value's text holds, as bits C++ does not read.
 "UnresolvedFacts" = "uint16_t"
-# A style value C++ hands back or lends is the pointer at the value it was given.
-"OwnedStyleValue" = "const Web::CSS::StyleValueFFI::StyleValueData*"
-"StyleValueRef" = "const Web::CSS::StyleValueFFI::StyleValueData*"
-# So is a parsed syntax, which C++ holds by pointer.
+# C++ holds a parsed syntax by pointer.
 "SyntaxNode" = "void"

@@ -221,6 +221,7 @@ impl RenderState {
                 may_have_auto_content_visibility: arena.may_have_auto_content_visibility(),
                 may_skip_contents: arena.may_skip_contents(),
                 may_have_position_options: arena.may_have_position_options(),
+                may_have_default_scroll_shift_anchor: arena.has_default_scroll_shift_anchor(),
             },
             selector_attribute_value_text_requirements_version: engine
                 .selector_attribute_value_text_requirements_version(),
@@ -309,9 +310,9 @@ impl RenderState {
         stop: &crate::stage_thread::StopWord,
     ) -> Option<(crate::layout::FlownRound, crate::layout::row_reads::RowSnapshot)> {
         let mut round = round.run(&mut self.arena, stop)?;
-        let shell_style_changes = round.take_shell_style_changes();
-        if !shell_style_changes.is_empty() {
-            self.owed.push(shell_style_changes);
+        let row_style_changes = round.take_row_style_changes();
+        if !row_style_changes.is_empty() {
+            self.owed.push(row_style_changes);
         }
         let rows = self
             .arena
@@ -392,6 +393,8 @@ pub(crate) struct ArenaFacts {
     pub(crate) may_skip_contents: bool,
     /// Whether a box was laid out with position options, or has a last successful position option.
     pub(crate) may_have_position_options: bool,
+    /// Whether a box was ever laid out with a default anchor box.
+    pub(crate) may_have_default_scroll_shift_anchor: bool,
 }
 
 // Every write the host makes is moved through its queue and into the render state, so a variant that carries a large
@@ -1105,8 +1108,8 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
     });
 }
 
-// A render state lives on the render owner, where nothing of the host may follow it: the shells and the callbacks into
-// the host's DOM are main-thread objects because of what they hold and do, and stay with the host. The state, what a
+// A render state lives on the render owner, where nothing of the host may follow it: the callbacks into the host's
+// DOM are main-thread objects because of what they do, and stay with the host. The state, what a
 // frame brings back, and every write the host sends it may cross, which the compiler checks here.
 const _: () = {
     const fn assert_send<T: Send + ?Sized>() {}
@@ -1371,9 +1374,7 @@ mod tests {
             0
         );
         host.with_arena_for_test(|arena| {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         });
     }
 
@@ -1397,9 +1398,7 @@ mod tests {
         assert!(host.rows().is_none());
         assert!(host.fresh_rows(ScriptForcedRead::for_test()).node(row).is_some());
         host.with_arena_for_test(|arena| {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         });
         assert!(host.rows().is_none());
     }
@@ -1421,7 +1420,7 @@ mod tests {
             LayoutWrite::DropSubtree { root: parent },
         );
         assert!(!written.was_attached);
-        written.host_work.pay(&crate::stage::MainThread::for_test());
+        written.host_work.pay(&mut crate::stage::MainThread::for_test());
         assert_eq!(host.with_arena_for_test(|arena| arena.live_slot_count()), 0);
     }
 
@@ -1463,7 +1462,7 @@ mod tests {
         host.with_arena_for_test(|arena| {
             arena
                 .free_subtree(viewport)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         });
     }
 
@@ -1481,12 +1480,12 @@ mod tests {
     fn a_write_set_aside_leaves_the_paint_preparation_stale_once_queued_again() {
         let test_host = TestHost::new();
         let host = test_host.host();
-        crate::painting::paint_changes::render_state_set_viewport_scroll_offset(
+        crate::painting::paint_changes::set_viewport_scroll_offset(
             host,
-            crate::layout::used_values::FfiCssPixelPoint {
-                x: crate::css::css_pixels::CssPixels::from_raw(0),
-                y: crate::css::css_pixels::CssPixels::from_raw(640),
-            },
+            crate::css::css_pixels::CssPixelPoint::new(
+                crate::css::css_pixels::CssPixels::from_raw(0),
+                crate::css::css_pixels::CssPixels::from_raw(640),
+            ),
         );
         host.set_writes_aside();
         // The properties prepared meanwhile read the render state as it was before the write.
@@ -1530,13 +1529,11 @@ mod tests {
         );
 
         host.with_arena_for_test(|arena| {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         });
         assert!(
             host.row_identities(ScriptForcedRead::for_test())
-                .shell_facts(row)
+                .row_facts(row)
                 .is_none()
         );
     }

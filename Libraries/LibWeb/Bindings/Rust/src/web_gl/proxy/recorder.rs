@@ -105,7 +105,7 @@ impl<T: Transport> Proxy<T> {
         proxy
     }
 
-    /// Nothing that was recorded for the lost context reaches the new one.
+    /// Nothing that was recorded for the lost context reaches the new one, which is lost itself if its replayer is gone.
     pub(crate) fn restore(&self, transport: T) {
         self.transport.replace(Rc::new(transport));
         self.lost.set(false);
@@ -134,7 +134,9 @@ impl<T: Transport> Proxy<T> {
             Some(buffer) => {
                 assert!(buffer.len() > SHARED_DATA_REGION_OFFSET);
                 assert!(buffer.as_ptr().cast::<AtomicU64>().is_aligned());
-                transport.set_shared_command_buffer(buffer);
+                if !transport.set_shared_command_buffer(buffer) {
+                    self.set_lost();
+                }
                 self.shared_command_buffer_start.set(buffer.as_ptr());
                 self.shared_data_capacity.set(buffer.len() - SHARED_DATA_REGION_OFFSET);
             }
@@ -291,7 +293,7 @@ impl<T: Transport> Proxy<T> {
         }
         if record.len() > self.shared_data_capacity.get() {
             self.flush_commands();
-            self.transport().send_commands(record, &[]);
+            self.send_commands(record, &[]);
             return;
         }
         self.rewind_shared_data_cursor_if_all_published_commands_executed();
@@ -332,11 +334,23 @@ impl<T: Transport> Proxy<T> {
         }
     }
 
+    /// Loses the context when there is no memory to send the commands in: every later command relies on them.
+    fn send_commands(&self, commands: &[u8], frames: &[T::Frame]) {
+        let transport = self.transport();
+        let Some(memory) = transport.create_shared_memory(commands.len()) else {
+            transport.lose_context();
+            return;
+        };
+        // SAFETY: The memory has room for the commands, and does not hold them yet.
+        unsafe { ptr::copy_nonoverlapping(commands.as_ptr(), memory.as_ptr(), commands.len()) };
+        transport.send_commands_written_to(&memory, commands.len(), frames);
+    }
+
     fn send_oversized_record(&self, record: &Record<'_>) {
         self.flush_commands();
         let transport = self.transport();
         let Some(memory) = transport.create_shared_memory(record.size()) else {
-            transport.send_commands(&record.encoded(), &[]);
+            transport.lose_context();
             return;
         };
         // SAFETY: The memory has room for the record, and holds neither its payload nor its data.
@@ -454,7 +468,7 @@ impl<T: Transport> Proxy<T> {
             return;
         }
         let frames = self.pending_frames.take();
-        self.transport().send_commands(&commands, &frames);
+        self.send_commands(&commands, &frames);
         commands.clear();
         self.out_of_line_commands.set(commands);
         self.keep_capacity_of_pending_frames(frames);

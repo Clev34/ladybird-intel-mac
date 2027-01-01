@@ -23,7 +23,7 @@ use crate::css::resolved_value::{has_committed_box, node_style};
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::cssom_view::{host_of, layout_node};
 use crate::dom::document::layout_is_up_to_date;
 use crate::dom::hooks::MediaStep;
@@ -44,12 +44,14 @@ use crate::html::media_data::ops;
 use crate::painting::paint_changes::{poster_frame_paint_facts, set_video_paint_facts};
 use crate::painting::replaced_paint_facts::{VideoFrameFacts, VideoPaintFacts};
 use crate::stage::MainThread;
+use crate::stage::{MayRunScript, TreeChange};
 
 unsafe extern "C" {
-    /// The connection of the page of the element to the compositor, or null where there is none or the navigable of the
-    /// element's document is not composited.
+    // None of these runs script, or updates style or layout.
+    /// The connection of the page of the node to the compositor, or null where there is none or the navigable of the
+    /// node's document is not composited.
     #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
-    fn web_html_media_element_compositor_connection(element: RawNodeRef) -> *const CompositorConnection;
+    pub(super) fn web_dom_node_compositor_connection(node: RawNodeRef) -> *const CompositorConnection;
     fn web_html_window_in_test_mode() -> bool;
     /// Counts one more or one fewer screen wake lock that the page of the document holds.
     fn web_dom_document_hold_screen_wake_lock(document: RawNodeRef, holds: bool);
@@ -88,7 +90,7 @@ fn is_video(element: NodeRef) -> bool {
 
 /// Has `element` show the video track of its playback manager with `track_identifier`.
 pub(crate) fn attach_selected_video_track_sink(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     track_identifier: u64,
 ) {
@@ -101,10 +103,13 @@ pub(crate) fn attach_selected_video_track_sink(
         playback_manager.set_video_resize_handler(
             handle,
             Some(Rc::new(move |size| {
-                weak.with_live(|main_thread, video| {
-                    let dimensions = Some((size.width(), size.height()));
-                    html_video_element::set_intrinsic_video_dimensions(main_thread, video, dimensions);
-                });
+                // SAFETY: The event loop runs the callback.
+                unsafe {
+                    weak.with_live_for_script(|main_thread, video| {
+                        let dimensions = Some((size.width(), size.height()));
+                        html_video_element::set_intrinsic_video_dimensions(main_thread, video, dimensions);
+                    });
+                }
             })),
         );
     }
@@ -113,14 +118,20 @@ pub(crate) fn attach_selected_video_track_sink(
     let sink = ActiveVideoSink::new(VideoSinkHandle(handle.value()));
     *state.active.borrow_mut() = Some(Rc::new(sink));
     state.is_ticking.set(None);
-    if is_video(element) {
-        (intersection_observer_hooks(main_thread).observe_a_video)(element.document().cell(), element.cell());
-    }
+    observe_shown_video(main_thread, element);
     register_video_sink(main_thread, element);
     // NB: The input is not started until the sink's ticking state is decided, which a visible document does in the next
     //     rendering update.
     video_sink_ticking_inputs_changed(main_thread, element);
     push_video_paint_facts(main_thread, element);
+}
+
+/// Has the document of `element` observe whether it is near the viewport, if it is a video that shows a sink.
+fn observe_shown_video(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
+    if is_video(element) && active_video_sink(&element).is_some() {
+        let hooks = intersection_observer_hooks(main_thread);
+        (hooks.observe_a_video.get(main_thread))(element.document().cell(), element.cell());
+    }
 }
 
 /// Has the compositor present the frames of the video sink of `element`, if both are there.
@@ -130,7 +141,7 @@ pub(crate) fn register_video_sink(_: &mut MainThread<'_>, element: NodeRef) {
     };
     // NB: Without a compositor to hear of it, the sink is registered when one connects.
     // SAFETY: The element is live, and its page keeps the connection while this runs on the main thread.
-    if let Some(connection) = unsafe { web_html_media_element_compositor_connection(element).as_ref() } {
+    if let Some(connection) = unsafe { web_dom_node_compositor_connection(element).as_ref() } {
         sink.register_with(connection.shared());
     }
 }
@@ -176,15 +187,15 @@ pub(super) fn finalize(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
 /// Has the new node document of `element` observe its video, and keep the screen awake for it, in place of
 /// `old_document`.
-pub(super) fn adopting_steps(main_thread: &mut MainThread<'_>, element: NodeRef, old_document: NodeRef) {
+pub(super) fn adopting_steps(tree: &mut TreeChange<'_, '_>, element: NodeRef, old_document: NodeRef) {
     if is_video(element) && active_video_sink(&element).is_some() {
-        let hooks = intersection_observer_hooks(main_thread);
-        (hooks.unobserve_a_video)(old_document.cell(), element.cell());
-        (hooks.observe_a_video)(element.document().cell(), element.cell());
+        (intersection_observer_hooks(tree).unobserve_a_video)(old_document.cell(), element.cell());
+        // NB: Beginning to observe updates animated styles, which has to wait until the tree is whole again.
+        tree.owe(observe_shown_video, element);
     }
 
     // NB: The new document may differ from the old one in visibility.
-    update_screen_wake_lock(main_thread, element);
+    update_screen_wake_lock(tree, element);
 }
 
 /// How many frames of its video tracks `element` has presented and dropped.
@@ -417,7 +428,7 @@ pub(crate) fn queue_video_paint_facts(main_thread: &mut MainThread<'_>, video: N
             VideoRepresentation::PosterFrame => VideoPaintFacts::PosterFrame(poster_frame_paint_facts(source)),
             VideoRepresentation::TransparentBlack => VideoPaintFacts::TransparentBlack,
         };
-    if let Some(host) = layout_node_arena_host(video.document(), false) {
+    if let Some(host) = host_if_made(video.document()) {
         set_video_paint_facts(host, style_node, facts);
     }
 }
@@ -480,7 +491,7 @@ pub(super) fn document_visibility_changed(main_thread: &mut MainThread<'_>, elem
 
 /// Has `element`, a media element, follow that it became or no longer is the Picture-in-Picture element of its
 /// document.
-fn picture_in_picture_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn picture_in_picture_element_changed(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     media_controls::update(main_thread, element);
     // NB: A Picture-in-Picture video stays on screen while its document is hidden, so it may keep the screen awake.
     update_screen_wake_lock(main_thread, element);
@@ -490,7 +501,7 @@ fn picture_in_picture_element_changed(main_thread: &mut MainThread<'_>, element:
 
 /// Sets the Picture-in-Picture element of `document`, a video element, or none.
 pub(crate) fn set_picture_in_picture_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     element: Option<NodeRef>,
 ) {

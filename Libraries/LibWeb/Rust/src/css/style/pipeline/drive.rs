@@ -11,6 +11,7 @@ use super::winner_store::WinnerStore;
 use crate::css::cascaded_properties::CascadedValues;
 use crate::css::computed_longhand_table::FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS;
 use crate::css::computed_values::GroupValuesWriter;
+use crate::css::style::style_computer::DEFAULT_USER_FONT_SIZE;
 
 /// Where a drive reads the records of the elements it computes against: its inheritance parent's,
 /// and its ancestors' for the box-type transformation and the monospace font-size recascade.
@@ -218,10 +219,10 @@ impl RetainedState {
                     .pointer()
                     .cast::<std::ffi::c_void>()
                 },
-                |font| font.font_family.pointer,
+                |font| font.font_family.pointer().cast(),
             );
             let (parent_font_slope, parent_font_oblique_angle) =
-                match parent_font.and_then(|font| font.font_style.style_value()) {
+                match parent_font.and_then(|font| font.font_style.optional_data()) {
                     Some(StyleValueData::FontStyle {
                         font_style,
                         angle_value,
@@ -242,7 +243,7 @@ impl RetainedState {
                 font_family: bridge::FfiHostHandle::from_pointer(parent_font_family),
                 generic_font_language: parent_font.map_or(bridge::GenericFontLanguage::Default, |font| {
                     self.generic_font_language(views[index - 1].0)
-                        .for_family(font.font_family.data())
+                        .for_family(font.font_family.optional_data())
                 }),
                 font_feature_values: [bridge::FfiHostHandle::default(); bridge::FONT_RESOLUTION_FEATURE_INPUT_COUNT],
                 font_size_raw: CssPixels::nearest_value_for(inherited_size).raw_value(),
@@ -497,7 +498,7 @@ impl RetainedState {
                         .cast::<crate::css::computed_value_types::FontValues>()
                         .deref()
                 };
-                font.font_family.data().is_some_and(font_family_is_monospace)
+                font.font_family.optional_data().is_some_and(font_family_is_monospace)
             });
         let font_family_is_monospace = match store.winning_declaration(prop::FONT_FAMILY) {
             Some((value, ..)) => match value.data() {
@@ -514,7 +515,7 @@ impl RetainedState {
         let medium_font_size_raw = if font_family_is_monospace {
             CssPixels::from_integer(13).raw_value()
         } else {
-            inputs.default_font_size_raw
+            DEFAULT_USER_FONT_SIZE.raw_value()
         };
         let mut recascaded_font_size_reads_viewport = false;
         let mut recascaded_font_size_includes_cascaded_value = false;
@@ -632,7 +633,6 @@ impl RetainedState {
             style_sheet_resource_contexts: resource_contexts.as_ptr(),
             style_sheet_resource_context_count: resource_contexts.len(),
             device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel,
-            initial_font_size_raw: inputs.initial_font_size_raw,
             default_font_size_raw: medium_font_size_raw,
             root_effective_zoom: fonts.root.effective_zoom(),
         };

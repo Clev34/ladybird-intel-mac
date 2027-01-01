@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use crate::css::style_value::RetainedStyleValueData;
 
 /// A resolved px-or-auto inset produced by anchor resolution. It takes
 /// precedence over every style read and reports
@@ -57,6 +58,16 @@ impl InsetValue<'_> {
                 .length_percentage()
                 .is_some_and(|length_percentage| length_percentage.contains_anchor_function()),
             Self::BareAnchor(_) => true,
+            Self::Resolved(_) => false,
+        }
+    }
+
+    pub(crate) fn references_default_anchor(self) -> bool {
+        match self {
+            Self::FromStyle(value) => value
+                .length_percentage()
+                .is_some_and(|length_percentage| length_percentage.references_default_anchor()),
+            Self::BareAnchor(value) => crate::css::calc::style_value_references_default_anchor(value),
             Self::Resolved(_) => false,
         }
     }
@@ -135,15 +146,14 @@ impl AnchorResolvedValues {
     pub(crate) fn new(resolved: &ResolvedAnchorSizes, frame: geometry::Frame) -> Self {
         let size = |value: Option<ResolvedSizeOverride>| {
             value.map(|value| match value {
-                ResolvedSizeOverride::Length(px) => ComputedSize::new(
-                    ComputedSizeKind::Length,
-                    ComputedStyleValueHandle::length(px.to_double()),
-                ),
+                ResolvedSizeOverride::Length(px) => {
+                    ComputedSize::new(ComputedSizeKind::Length, RetainedStyleValueData::length(px.to_double()))
+                }
                 ResolvedSizeOverride::Keyword(kind) => ComputedSize::keyword(kind),
             })
         };
         let margin = |value: Option<CssPixels>| {
-            value.map(|px| ComputedLengthPercentageOrAuto::new(false, ComputedStyleValueHandle::length(px.to_double())))
+            value.map(|px| ComputedLengthPercentageOrAuto::new(false, RetainedStyleValueData::length(px.to_double())))
         };
         Self {
             width: size(resolved.width),
@@ -535,14 +545,7 @@ impl<'a> StyleValues<'a> {
             geometry::Side::Bottom => &values.bottom_anchor_inset_wrapper,
             geometry::Side::Left => &values.left_anchor_inset_wrapper,
         };
-        // SAFETY: The node's style group payload retains the wrapper for the
-        // view's lifetime.
-        unsafe {
-            handle
-                .pointer
-                .cast::<crate::css::style_value::StyleValueData>()
-                .as_ref()
-        }
+        handle.optional_data()
     }
 
     fn inset_value(self, side: geometry::Side) -> InsetValue<'a> {
@@ -720,7 +723,7 @@ pub(crate) unsafe fn anchor_function_fallback_node(
             calc_node_create_px_dimension(percentage_basis.to_double() * (value / 100.0))
         }
         Some(StyleValueData::Calculated { .. }) => {
-            // SAFETY: The anchor function shell retains the fallback calculation for
+            // SAFETY: The anchor function retains the fallback calculation for
             // this synchronous resolution.
             let resolved = unsafe {
                 resolve_calc_with_external_resolutions(
@@ -732,7 +735,7 @@ pub(crate) unsafe fn anchor_function_fallback_node(
             };
             resolved.map_or(std::ptr::null(), calc_node_create_px_dimension)
         }
-        // SAFETY: The outer anchor function shell retains the nested one for this synchronous resolution.
+        // SAFETY: The outer anchor function retains the nested one for this synchronous resolution.
         Some(StyleValueData::Anchor { .. } | StyleValueData::AnchorSize { .. }) => unsafe {
             resolve_non_math_function(callback_context, fallback_value.pointer().cast())
         },
@@ -744,12 +747,12 @@ pub(crate) unsafe fn anchor_function_fallback_node(
 
 /// Resolves an anchor() or anchor-size() function outside the abspos engine, where it is unresolvable and resolves
 /// to its fallback value. The callback context is the percentage basis.
-unsafe extern "C" fn resolve_unresolvable_anchor_function(context: *mut c_void, shell: *const c_void) -> *const c_void {
+unsafe extern "C" fn resolve_unresolvable_anchor_function(context: *mut c_void, value: *const c_void) -> *const c_void {
     use crate::css::style_value::StyleValueData;
     // SAFETY: The context is the percentage basis resolve_calc_with_unresolvable_anchor_functions passes.
     let percentage_basis = unsafe { *context.cast::<CssPixels>() };
-    // SAFETY: `shell` is the live style value the calc core's non-math-function node retains.
-    match unsafe { &*shell.cast::<StyleValueData>() }.anchor_name_and_fallback() {
+    // SAFETY: `value` is the live style value the calc core's non-math-function node retains.
+    match unsafe { &*value.cast::<StyleValueData>() }.anchor_name_and_fallback() {
         Some((_, _, fallback_value)) => unsafe {
             anchor_function_fallback_node(
                 fallback_value,

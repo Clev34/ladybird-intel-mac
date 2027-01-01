@@ -6,14 +6,12 @@
 
 //! The Rust style computation core.
 //!
-//! This module is growing into StyleComputer's cascade and compute logic. The
-//! first piece is length absolutization: resolving font-relative, viewport-
-//! relative and absolute lengths to pixels during style computation, exactly
-//! as the C++ implementation does (the resolved value is the unrounded double;
+//! It resolves font-relative, viewport-relative and absolute lengths to pixels
+//! during style computation (the resolved value is the unrounded double;
 //! CSSPixels fixed-point rounding happens later at the consumers).
 //!
 //! Element-bound inputs, such as container sizes and tree positions, are
-//! snapshotted by C++ before entering the Rust computation drive.
+//! snapshotted before the computation drive.
 
 use crate::css::computed_values::GroupValuesWriter;
 use crate::css::css_string::CssString;
@@ -43,6 +41,7 @@ use crate::css::property_metadata::longhands_for_shorthand;
 use crate::css::property_metadata::property_id;
 use crate::css::property_metadata::property_is_inherited;
 use crate::css::property_metadata::property_is_shorthand;
+use crate::css::style::style_computer::DEFAULT_USER_FONT_SIZE;
 use crate::css::style_value::{RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData};
 
 /// The metrics that the lengths relative to the font of a style with `font` resolve against.
@@ -972,7 +971,6 @@ pub(crate) fn font_family_is_monospace(value: &StyleValueData) -> bool {
 /// deduplicate by tag with the later occurrence taking precedence, then sort
 /// the survivors ascending by tag.
 /// https://drafts.csswg.org/css-fonts/#font-feature-settings-prop
-#[allow(clippy::arc_with_non_send_sync)]
 fn compute_font_feature_tag_value_list(value: &StyleValueData) -> StyleValueArc {
     let StyleValueData::ValueList {
         values,
@@ -1106,7 +1104,6 @@ fn position_area_span_all_remap(block_keyword: u16, inline_keyword: u16) -> Opti
 }
 
 // https://drafts.csswg.org/css-anchor-position/#position-area-computed
-#[allow(clippy::arc_with_non_send_sync)]
 fn compute_position_area(value: &StyleValueData) -> Option<StyleValueArc> {
     // The computed value of a <position-area> value is the two keywords indicating the selected tracks in each axis,
     // with the long (block-start) and short (start) logical keywords treated as equivalent. It serializes in the order
@@ -1156,7 +1153,6 @@ fn compute_position_area(value: &StyleValueData) -> Option<StyleValueArc> {
 
 /// The computed dash list, with each number converted to the length it measures in user units.
 /// None when the list holds no numbers, so an unchanged list keeps its identity.
-#[allow(clippy::arc_with_non_send_sync)]
 fn stroke_dasharray_numbers_as_lengths(value: &StyleValueData) -> Option<StyleValueArc> {
     let StyleValueData::ValueList {
         values,
@@ -1193,7 +1189,6 @@ fn stroke_dasharray_numbers_as_lengths(value: &StyleValueData) -> Option<StyleVa
 }
 
 /// The computed two-value list for a `border-spacing` member used for both axes.
-#[allow(clippy::arc_with_non_send_sync)]
 fn border_spacing_pair(single: StyleValueData) -> StyleValueArc {
     let single = RetainedStyleValueData::from_arc(StyleValueArc::new(single));
     StyleValueArc::new(StyleValueData::ValueList {
@@ -1206,7 +1201,6 @@ fn border_spacing_pair(single: StyleValueData) -> StyleValueArc {
 /// https://drafts.csswg.org/css-borders-4/#border-shape-geometry-box
 /// The computed value of a border-shape leaves out the reference boxes that are the defaults, and keeps one of two
 /// shapes that are the same against the same box. Returns `None` when the value is already canonical.
-#[allow(clippy::arc_with_non_send_sync)]
 fn canonicalize_border_shape(value: &StyleValueData) -> Option<StyleValueArc> {
     let StyleValueData::ValueList { values, .. } = value else {
         return None;
@@ -1256,7 +1250,6 @@ fn canonicalize_border_shape(value: &StyleValueData) -> Option<StyleValueArc> {
 /// https://drafts.csswg.org/scroll-animations-1/#animation-range-start
 /// A computed range edge leaves out the progress after a range name when it is the default for the edge: 0% for a
 /// start, 100% for an end. Returns `None` when the value is already canonical.
-#[allow(clippy::arc_with_non_send_sync)]
 fn canonicalize_animation_range(value: &StyleValueData, default_offset: f64) -> Option<StyleValueArc> {
     // A calculation that resolves to the default percentage, with no length part, is left out too.
     let is_percentage_of = |offset: &StyleValueData, percentage: f64| match offset {
@@ -1311,7 +1304,6 @@ fn canonicalize_animation_range(value: &StyleValueData, default_offset: f64) -> 
 /// https://drafts.csswg.org/motion-1/#offset-rotate-property
 /// Computed value: computed <angle> value, optionally preceded by auto
 /// Returns `None` when the value is already canonical.
-#[allow(clippy::arc_with_non_send_sync)]
 fn canonicalize_offset_rotate(value: &StyleValueData) -> Option<StyleValueArc> {
     // NB: The index of degrees in Units.json.
     const DEGREES: u8 = 0;
@@ -1352,7 +1344,6 @@ fn canonicalize_offset_rotate(value: &StyleValueData) -> Option<StyleValueArc> {
 }
 
 // https://drafts.csswg.org/css-contain-2/#contain-property
-#[allow(clippy::arc_with_non_send_sync)]
 fn collapse_containment_list(value: &StyleValueData) -> Option<StyleValueArc> {
     let StyleValueData::ValueList { values, .. } = value else {
         return None;
@@ -1543,14 +1534,6 @@ pub struct FfiEffectiveColorSchemeInput {
     pub document_supported_scheme_count: usize,
 }
 
-#[repr(C)]
-pub struct FfiDocumentLonghandInput {
-    pub color_scheme_input: FfiEffectiveColorSchemeInput,
-    pub device_pixels_per_css_pixel: f64,
-    pub initial_font_size_raw: i32,
-    pub default_font_size_raw: i32,
-}
-
 impl FfiEffectiveColorSchemeInput {
     /// # Safety
     /// The document-supported scheme storage must be valid for the returned
@@ -1592,10 +1575,37 @@ pub struct FfiStyleComputationEnvironment {
     pub style_sheet_resource_contexts: *const FfiStyleSheetResourceContext,
     pub style_sheet_resource_context_count: usize,
     pub device_pixels_per_css_pixel: f64,
-    pub initial_font_size_raw: i32,
     pub default_font_size_raw: i32,
     /// The effective zoom of the document element, whose font metrics `rem` and `rlh` lengths resolve against.
     pub root_effective_zoom: f64,
+}
+
+impl FfiStyleComputationEnvironment {
+    /// The environment of a style that no element has.
+    pub(crate) fn outside_an_element(
+        color_scheme_input: FfiEffectiveColorSchemeInput,
+        device_pixels_per_css_pixel: f64,
+    ) -> Self {
+        Self {
+            box_type_input: FfiBoxTypeTransformationInput::default(),
+            color_scheme_input,
+            is_th_element: false,
+            has_new_font_size: false,
+            new_font_size_includes_cascaded_value: false,
+            has_tree_counting_context: false,
+            sibling_count: 0,
+            sibling_index: 0,
+            random_base_values: std::ptr::null(),
+            random_base_value_count: 0,
+            document_base_url: std::ptr::null(),
+            document_base_url_length: 0,
+            style_sheet_resource_contexts: std::ptr::null(),
+            style_sheet_resource_context_count: 0,
+            device_pixels_per_css_pixel,
+            default_font_size_raw: DEFAULT_USER_FONT_SIZE.raw_value(),
+            root_effective_zoom: 0.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -1619,7 +1629,6 @@ impl FfiStyleSheetResourceContext {
 }
 
 /// These conversions only need the value itself, after resolving any relative lengths.
-#[allow(clippy::arc_with_non_send_sync)]
 fn normalize_absolutized_value(property: u16, data: &StyleValueData) -> Option<StyleValueArc> {
     use crate::css::property_metadata::property_id as prop;
     match (property, data) {
@@ -1639,7 +1648,6 @@ fn normalize_absolutized_value(property: u16, data: &StyleValueData) -> Option<S
 /// https://drafts.csswg.org/css-transforms/#transform-origin-property
 /// top and left compute to 0%, center computes to 50%, and bottom and right
 /// compute to 100%. A None return means the value is already computed.
-#[allow(clippy::arc_with_non_send_sync)]
 fn compute_transform_origin(value: &StyleValueData) -> Option<StyleValueArc> {
     let StyleValueData::ValueList {
         values,
@@ -1907,7 +1915,6 @@ fn clear_longhand_bit(words: &mut [u64], property_id: u16) {
     words[index / 64] &= !(1 << (index % 64));
 }
 
-#[allow(clippy::arc_with_non_send_sync)]
 fn retained_new(value: StyleValueData) -> RetainedStyleValueData {
     RetainedStyleValueData::from_arc(StyleValueArc::new(value))
 }
@@ -2194,7 +2201,6 @@ pub(crate) unsafe fn drive_property_computation(
     let has_new_font_size = environment.has_new_font_size;
     let new_font_size_includes_cascaded_value = has_new_font_size && environment.new_font_size_includes_cascaded_value;
     let device_pixels_per_css_pixel = environment.device_pixels_per_css_pixel;
-    let initial_font_size_raw = environment.initial_font_size_raw;
     let default_font_size_raw = environment.default_font_size_raw;
     let tree_counting_context = environment
         .has_tree_counting_context
@@ -2846,8 +2852,7 @@ pub(crate) unsafe fn drive_property_computation(
                                 _ => None,
                             },
                             None => Some((
-                                CssPixels::from_raw(initial_font_size_raw).to_double()
-                                    * property_zoom.length_effective_zoom(),
+                                DEFAULT_USER_FONT_SIZE.to_double() * property_zoom.length_effective_zoom(),
                                 0,
                             )),
                         };
@@ -4381,16 +4386,15 @@ pub(crate) fn timeline_declarations(
     values: &crate::css::computed_value_types::AnimationValues,
     mut declare: impl FnMut(TimelineDeclaration<'_>),
 ) {
-    let items = |handle: &crate::css::computed_value_types::ComputedStyleValueHandle| -> Vec<&StyleValueData> {
-        // SAFETY: A computed style group's handles point at retained style values it owns.
-        match unsafe { handle.pointer.cast::<StyleValueData>().as_ref() } {
+    fn items(handle: &RetainedStyleValueData) -> Vec<&StyleValueData> {
+        match handle.optional_data() {
             None => Vec::new(),
             Some(StyleValueData::ValueList { values, separator, .. }) if *separator == 1 => {
                 values.as_slice().iter().map(|value| value.data()).collect()
             }
             Some(value) => vec![value],
         }
-    };
+    }
     let axis_of = |values: &[&StyleValueData], index: usize| match values.get(index % values.len().max(1)) {
         Some(StyleValueData::Keyword { keyword }) => keyword_to_axis(*keyword).unwrap_or(axis::BLOCK),
         _ => axis::BLOCK,
@@ -4429,8 +4433,7 @@ pub(crate) fn timeline_scope(
     values: &crate::css::computed_value_types::AnimationValues,
     mut scope: impl FnMut(&CssString),
 ) -> TimelineScope {
-    // SAFETY: A computed style group's handles point at retained style values it owns.
-    let Some(value) = (unsafe { values.timeline_scope.pointer.cast::<StyleValueData>().as_ref() }) else {
+    let Some(value) = values.timeline_scope.optional_data() else {
         return TimelineScope::None;
     };
     let names: Vec<&StyleValueData> = match value {
@@ -4459,23 +4462,12 @@ pub(crate) fn timeline_declarations_equal(
     a: &crate::css::computed_value_types::AnimationValues,
     b: &crate::css::computed_value_types::AnimationValues,
 ) -> bool {
-    let same = |a: &crate::css::computed_value_types::ComputedStyleValueHandle,
-                b: &crate::css::computed_value_types::ComputedStyleValueHandle| {
-        // SAFETY: A computed style group's handles point at retained style values it owns.
-        let (a, b) = unsafe {
-            (
-                a.pointer.cast::<StyleValueData>().as_ref(),
-                b.pointer.cast::<StyleValueData>().as_ref(),
-            )
-        };
-        a == b
-    };
-    same(&a.scroll_timeline_name, &b.scroll_timeline_name)
-        && same(&a.scroll_timeline_axis, &b.scroll_timeline_axis)
-        && same(&a.view_timeline_name, &b.view_timeline_name)
-        && same(&a.view_timeline_axis, &b.view_timeline_axis)
-        && same(&a.view_timeline_inset, &b.view_timeline_inset)
-        && same(&a.timeline_scope, &b.timeline_scope)
+    a.scroll_timeline_name == b.scroll_timeline_name
+        && a.scroll_timeline_axis == b.scroll_timeline_axis
+        && a.view_timeline_name == b.view_timeline_name
+        && a.view_timeline_axis == b.view_timeline_axis
+        && a.view_timeline_inset == b.view_timeline_inset
+        && a.timeline_scope == b.timeline_scope
 }
 
 /// Whether `values` declares a named timeline, or scopes timeline names.
@@ -4487,10 +4479,8 @@ pub(crate) fn declare_timelines(values: &crate::css::computed_value_types::Anima
             _ => true,
         }
     }
-    let is_declared = |handle: &crate::css::computed_value_types::ComputedStyleValueHandle| {
-        // SAFETY: A computed style group's handles point at retained style values it owns.
-        unsafe { handle.pointer.cast::<StyleValueData>().as_ref() }.is_some_and(declares_name)
-    };
+    let is_declared =
+        |handle: &crate::css::style_value::RetainedStyleValueData| handle.optional_data().is_some_and(declares_name);
     is_declared(&values.scroll_timeline_name)
         || is_declared(&values.view_timeline_name)
         || is_declared(&values.timeline_scope)
@@ -4945,65 +4935,13 @@ pub(crate) fn display_of(value: &RetainedStyleValueData) -> FfiDisplay {
 
 /// The document's own style, computed from `defaults`. Unlike a normal element drive, no cascade, inheritance, or
 /// element-specific adjustment participates.
-///
-/// # Safety
-/// `input` must point at a valid input block for the duration of this call.
-unsafe fn create_document_style_record(
+fn create_document_style_record(
     defaults: &crate::css::computed_values::DefaultGroups,
-    input: &FfiDocumentLonghandInput,
+    environment: &FfiStyleComputationEnvironment,
     viewport_size: FfiViewportSize,
     length: &FfiLengthResolutionContext,
 ) -> crate::css::style::pipeline::Record {
     let store = CascadedPropertyStore::new();
-    let environment = FfiStyleComputationEnvironment {
-        box_type_input: FfiBoxTypeTransformationInput {
-            display: FfiDisplay::inline(),
-            position: keyword::STATIC,
-            float_value: keyword::NONE,
-            is_br_element: false,
-            is_document_element: false,
-            is_mathml_element: false,
-            is_mathml_mtable: false,
-            is_mathml_mtr: false,
-            is_mathml_mtd: false,
-            has_parent_display: false,
-            parent_inlinifies: false,
-            writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
-            parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
-            is_svg_element: false,
-            is_outermost_svg_element: false,
-            parent_display: FfiDisplay::block(),
-            is_wbr_element: false,
-            disallow_display_contents: false,
-            rewrite_inline_flow: false,
-            is_button_element: false,
-            force_line_height_normal: false,
-            check_input_line_height: false,
-            hide_audio_without_controls: false,
-            is_table_element: false,
-            force_position_static: false,
-            force_symbol_display_inline: false,
-            webkit_box_layout_transformation_applies: false,
-            in_top_layer: false,
-        },
-        color_scheme_input: input.color_scheme_input,
-        is_th_element: false,
-        has_new_font_size: false,
-        new_font_size_includes_cascaded_value: false,
-        has_tree_counting_context: false,
-        sibling_count: 0,
-        sibling_index: 0,
-        random_base_values: std::ptr::null(),
-        random_base_value_count: 0,
-        document_base_url: std::ptr::null(),
-        document_base_url_length: 0,
-        style_sheet_resource_contexts: std::ptr::null(),
-        style_sheet_resource_context_count: 0,
-        device_pixels_per_css_pixel: input.device_pixels_per_css_pixel,
-        initial_font_size_raw: input.initial_font_size_raw,
-        default_font_size_raw: input.default_font_size_raw,
-        root_effective_zoom: 1.0,
-    };
     // The document's values compute from nothing: from the default groups, which hold no values.
     crate::css::computed_values::with_default_seed(defaults, |seed| {
         let mut writer = crate::css::computed_values::GroupValuesWriter::seeded_for_child(
@@ -5028,7 +4966,7 @@ unsafe fn create_document_style_record(
                     &store,
                     None,
                     None,
-                    &environment,
+                    environment,
                     None,
                     phase,
                     length_resolution_context,
@@ -5064,28 +5002,20 @@ unsafe fn create_document_style_record(
     })
 }
 
-/// Computes the document's own style and interns the record holding its groups, which the caller pins, with the font
-/// the document's font resolver resolves for it, which a request it refills notes as `document_node`'s. Answers the
-/// record, or 0 where the document published no font resolver.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `input` must point at a valid input block for
-/// the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_intern_document_style(
+/// Computes the document's own style in `environment` and interns the record holding its groups, which the caller pins,
+/// with the font the document's font resolver resolves for it, which a request it refills notes as `document_node`'s.
+/// Answers the record, or 0 where the document published no font resolver.
+pub(crate) fn intern_document_style(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
-    input: &FfiDocumentLonghandInput,
-    document_node: u32,
+    environment: &FfiStyleComputationEnvironment,
+    document_node: crate::css::style::tree::StyleNodeID,
 ) -> u64 {
     let viewport_size = host.engine_memo().style_computer.viewport_size();
     crate::css::style::engine_calls::with_engine(read, host, |engine| {
         let length = FfiLengthResolutionContext::outside_an_element(viewport_size);
-        // SAFETY: Guaranteed by the caller.
-        let record = unsafe { create_document_style_record(engine.default_groups(), input, viewport_size, &length) };
-        let node = crate::css::style::tree::StyleNodeID::from_raw(document_node)
-            .expect("a document whose layout is updated has a style node");
-        crate::css::style::bridge::intern_document_style(engine, &record, node, &length)
+        let record = create_document_style_record(engine.default_groups(), environment, viewport_size, &length);
+        crate::css::style::bridge::intern_document_style(engine, &record, document_node, &length)
     })
 }
 
@@ -6523,18 +6453,6 @@ mod working_set;
 pub(crate) use adjustments::*;
 pub use working_set::AnimationWorkingSet;
 
-/// The computed value of `property` that the style `record` holds, or null, borrowed while the
-/// record lives.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_record_longhand(
-    record: &crate::css::style::pipeline::Record,
-    property: u16,
-) -> *const StyleValueData {
-    crate::css::style::ViewLonghands::of_record(record)
-        .handle(property)
-        .map_or(std::ptr::null(), |value| value.pointer())
-}
-
 /// Whether the style records `first` and `second` compute `property` to the same value, without their animations.
 pub(crate) fn style_records_compute_alike(
     first: &crate::css::style::pipeline::Record,
@@ -6551,14 +6469,6 @@ pub(crate) fn style_records_compute_alike(
     value(first)
         .zip(value(second))
         .is_some_and(|(first, second)| crate::css::transition::values_equal(first, second))
-}
-
-/// One bit per longhand of the style `record`: whether its value is important.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_record_importance_bits(record: &crate::css::style::pipeline::Record) -> *const u8 {
-    crate::css::style::ViewLonghands::of_record(record)
-        .importance_bits()
-        .as_ptr()
 }
 
 /// Computes the font-weight property from its absolutized value.
